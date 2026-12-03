@@ -316,10 +316,12 @@ describe("OAuth discovery metadata endpoints", () => {
       issuer: TEST_ORIGIN,
       authorization_endpoint: `${TEST_ORIGIN}/authorize`,
       token_endpoint: `${TEST_ORIGIN}/oauth/token`,
+      revocation_endpoint: `${TEST_ORIGIN}/oauth/revoke`,
       registration_endpoint: `${TEST_ORIGIN}/oauth/register`,
       response_types_supported: ["code"],
       grant_types_supported: ["authorization_code", "refresh_token"],
       token_endpoint_auth_methods_supported: ["none"],
+      revocation_endpoint_auth_methods_supported: ["none"],
       code_challenge_methods_supported: ["S256"],
     });
   });
@@ -672,6 +674,9 @@ describe("Authorization endpoint (GET /authorize and POST /authorize)", () => {
       redirect: "manual",
     });
     expect(expiredPost.status).toBe(400);
+    await expect(expiredPost.text()).resolves.toContain(
+      "This approval expired. Return to Claude and reconnect.",
+    );
   });
 });
 

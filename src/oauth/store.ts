@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import {
@@ -64,6 +64,12 @@ export type RefreshRotationResult =
       error: "invalid_grant" | "invalid_target";
       description: string;
     };
+
+export interface ClearedGrantsCount {
+  clients: number;
+  accessTokens: number;
+  refreshTokens: number;
+}
 
 export interface OAuthStoreOptions {
   ownerSecretHash: string;
@@ -165,8 +171,9 @@ export class OAuthStore {
   private readonly clients = new Map<string, OAuthClientRecord>();
   private readonly accessTokens = new Map<string, AccessTokenRecord>();
   private readonly refreshTokens = new Map<string, RefreshTokenRecord>();
-  private loadPromise: Promise<void> | null = null;
-  private writeQueue: Promise<void> = Promise.resolve();
+  private loaded = false;
+  private lastDiskSignature: string | null = null;
+  private operationQueue: Promise<void> = Promise.resolve();
 
   constructor(configDir: string, options: OAuthStoreOptions) {
     this.filePath = oauthStoreFilePath(configDir);
@@ -175,11 +182,53 @@ export class OAuthStore {
     this.matchesOwnerSecretHash = options.matchesOwnerSecretHash;
   }
 
-  async load(): Promise<void> {
-    if (!this.loadPromise) {
-      this.loadPromise = this.loadFromDisk();
+  private clearInMemory(): void {
+    this.clients.clear();
+    this.accessTokens.clear();
+    this.refreshTokens.clear();
+  }
+
+  private async readDiskSignature(): Promise<string | null> {
+    try {
+      const info = await stat(this.filePath);
+      return `${info.dev}:${info.ino}:${info.mtimeMs}:${info.ctimeMs}:${info.size}`;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return null;
+      }
+      throw error;
     }
-    await this.loadPromise;
+  }
+
+  private runSerialized<T>(operation: () => Promise<T>): Promise<T> {
+    const next = this.operationQueue.then(operation);
+    // Keep the queue alive even if one operation fails so later operations can proceed.
+    this.operationQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  private async syncFromDiskUnlocked(): Promise<void> {
+    const signature = await this.readDiskSignature();
+    if (this.loaded && signature === this.lastDiskSignature) {
+      return;
+    }
+    if (signature === null) {
+      this.clearInMemory();
+      this.loaded = true;
+      this.lastDiskSignature = null;
+      return;
+    }
+    await this.loadFromDisk();
+    this.loaded = true;
+    this.lastDiskSignature = await this.readDiskSignature();
+  }
+
+  async load(): Promise<void> {
+    await this.operationQueue;
+    await this.syncFromDiskUnlocked();
   }
 
   private async loadFromDisk(): Promise<void> {
@@ -188,6 +237,7 @@ export class OAuthStore {
       rawText = await readFile(this.filePath, "utf8");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        this.clearInMemory();
         return;
       }
       throw error;
@@ -211,6 +261,7 @@ export class OAuthStore {
 
     const storedHash = result.data.ownerSecretHash?.toLowerCase();
     if (storedHash === undefined) {
+      this.clearInMemory();
       return;
     }
     // A plaintext override can verify the snapshot with its original scrypt salt.
@@ -218,6 +269,7 @@ export class OAuthStore {
       storedHash !== this.ownerSecretHash &&
       !this.matchesOwnerSecretHash?.(storedHash)
     ) {
+      this.clearInMemory();
       return;
     }
     this.ownerSecretHash = storedHash;
@@ -319,33 +371,32 @@ export class OAuthStore {
     };
   }
 
-  private persist(): Promise<void> {
-    const writeOperation = this.writeQueue.then(async () => {
-      await writeSecureJsonFile(this.filePath, this.snapshot());
-    });
-    // Keep the queue alive even if one write fails so later writes can proceed.
-    this.writeQueue = writeOperation.catch(() => undefined);
-    return writeOperation;
+  private async persistUnlocked(): Promise<void> {
+    await writeSecureJsonFile(this.filePath, this.snapshot());
+    this.loaded = true;
+    this.lastDiskSignature = await this.readDiskSignature();
   }
 
   async saveApprovedClient(
     record: OAuthClientRecord,
   ): Promise<OAuthClientRecord> {
-    await this.load();
-    const existing = this.clients.get(record.clientId);
-    if (existing && sameClientRecord(existing, record)) {
-      return existing;
-    }
-    const stored: OAuthClientRecord = {
-      ...record,
-      redirectUris: [...record.redirectUris],
-      grantTypes: ["authorization_code", "refresh_token"],
-      responseTypes: ["code"],
-      tokenEndpointAuthMethod: "none",
-    };
-    this.clients.set(stored.clientId, stored);
-    await this.persist();
-    return stored;
+    return this.runSerialized(async () => {
+      await this.syncFromDiskUnlocked();
+      const existing = this.clients.get(record.clientId);
+      if (existing && sameClientRecord(existing, record)) {
+        return existing;
+      }
+      const stored: OAuthClientRecord = {
+        ...record,
+        redirectUris: [...record.redirectUris],
+        grantTypes: ["authorization_code", "refresh_token"],
+        responseTypes: ["code"],
+        tokenEndpointAuthMethod: "none",
+      };
+      this.clients.set(stored.clientId, stored);
+      await this.persistUnlocked();
+      return stored;
+    });
   }
 
   async getClient(clientId: string): Promise<OAuthClientRecord | null> {
@@ -361,44 +412,46 @@ export class OAuthStore {
     refreshTokenTtlSeconds: number;
     familyId?: string;
   }): Promise<IssuedTokenPair> {
-    await this.load();
-    const currentMs = this.now();
-    const familyId = input.familyId ?? randomBytes(16).toString("base64url");
-    const accessToken = generateOpaqueToken(32);
-    const refreshToken = generateOpaqueToken(32);
-    const accessHash = hashToken(accessToken);
-    const refreshHash = hashToken(refreshToken);
+    return this.runSerialized(async () => {
+      await this.syncFromDiskUnlocked();
+      const currentMs = this.now();
+      const familyId = input.familyId ?? randomBytes(16).toString("base64url");
+      const accessToken = generateOpaqueToken(32);
+      const refreshToken = generateOpaqueToken(32);
+      const accessHash = hashToken(accessToken);
+      const refreshHash = hashToken(refreshToken);
 
-    this.accessTokens.set(accessHash, {
-      tokenHash: accessHash,
-      clientId: input.clientId,
-      resource: input.resource,
-      scopes: [...input.scopes],
-      familyId,
-      issuedAtMs: currentMs,
-      expiresAtMs: currentMs + input.accessTokenTtlSeconds * 1000,
-      revoked: false,
+      this.accessTokens.set(accessHash, {
+        tokenHash: accessHash,
+        clientId: input.clientId,
+        resource: input.resource,
+        scopes: [...input.scopes],
+        familyId,
+        issuedAtMs: currentMs,
+        expiresAtMs: currentMs + input.accessTokenTtlSeconds * 1000,
+        revoked: false,
+      });
+
+      this.refreshTokens.set(refreshHash, {
+        tokenHash: refreshHash,
+        clientId: input.clientId,
+        resource: input.resource,
+        scopes: [...input.scopes],
+        familyId,
+        issuedAtMs: currentMs,
+        expiresAtMs: currentMs + input.refreshTokenTtlSeconds * 1000,
+        used: false,
+        revoked: false,
+      });
+
+      await this.persistUnlocked();
+      return {
+        accessToken,
+        refreshToken,
+        expiresIn: input.accessTokenTtlSeconds,
+        familyId,
+      };
     });
-
-    this.refreshTokens.set(refreshHash, {
-      tokenHash: refreshHash,
-      clientId: input.clientId,
-      resource: input.resource,
-      scopes: [...input.scopes],
-      familyId,
-      issuedAtMs: currentMs,
-      expiresAtMs: currentMs + input.refreshTokenTtlSeconds * 1000,
-      used: false,
-      revoked: false,
-    });
-
-    await this.persist();
-    return {
-      accessToken,
-      refreshToken,
-      expiresIn: input.accessTokenTtlSeconds,
-      familyId,
-    };
   }
 
   async verifyAccessToken(token: string): Promise<AccessTokenRecord | null> {
@@ -430,6 +483,48 @@ export class OAuthStore {
     return changed;
   }
 
+  async revokeToken(input: {
+    token: string;
+    clientId: string;
+    tokenTypeHint?: string;
+  }): Promise<{ revoked: boolean }> {
+    return this.runSerialized(async () => {
+      await this.syncFromDiskUnlocked();
+      if (input.token.length === 0) {
+        return { revoked: false };
+      }
+      const tokenHash = hashToken(input.token);
+      const checkAccessFirst = input.tokenTypeHint !== "refresh_token";
+      const record = checkAccessFirst
+        ? (this.accessTokens.get(tokenHash) ?? this.refreshTokens.get(tokenHash))
+        : (this.refreshTokens.get(tokenHash) ?? this.accessTokens.get(tokenHash));
+
+      if (!record || record.clientId !== input.clientId) {
+        return { revoked: false };
+      }
+
+      const changed = this.revokeFamily(record.familyId);
+      if (changed) {
+        await this.persistUnlocked();
+      }
+      return { revoked: changed };
+    });
+  }
+
+  async clearAllGrants(): Promise<ClearedGrantsCount> {
+    return this.runSerialized(async () => {
+      await this.syncFromDiskUnlocked();
+      const counts: ClearedGrantsCount = {
+        clients: this.clients.size,
+        accessTokens: this.accessTokens.size,
+        refreshTokens: this.refreshTokens.size,
+      };
+      this.clearInMemory();
+      await this.persistUnlocked();
+      return counts;
+    });
+  }
+
   async rotateRefreshToken(input: {
     refreshToken: string;
     clientId: string;
@@ -438,106 +533,107 @@ export class OAuthStore {
     accessTokenTtlSeconds: number;
     refreshTokenTtlSeconds: number;
   }): Promise<RefreshRotationResult> {
-    await this.load();
-    const currentMs = this.now();
-    const record = this.refreshTokens.get(hashToken(input.refreshToken));
-    if (!record) {
-      return {
-        ok: false,
-        error: "invalid_grant",
-        description: "Refresh token is invalid.",
-      };
-    }
-
-    if (record.used) {
-      if (this.revokeFamily(record.familyId)) {
-        await this.persist();
-      }
-      return {
-        ok: false,
-        error: "invalid_grant",
-        description: "Refresh token has already been used.",
-      };
-    }
-
-    if (record.revoked || record.expiresAtMs <= currentMs) {
-      return {
-        ok: false,
-        error: "invalid_grant",
-        description: "Refresh token is expired or revoked.",
-      };
-    }
-
-    if (record.clientId !== input.clientId) {
-      return {
-        ok: false,
-        error: "invalid_grant",
-        description: "Refresh token was not issued to this client.",
-      };
-    }
-
-    if (input.resource !== undefined && input.resource.length > 0) {
-      if (
-        !matchesResourceAudience(input.resource, input.publicOrigin) ||
-        canonicalResourceUrl(input.publicOrigin) !== record.resource
-      ) {
+    return this.runSerialized(async () => {
+      await this.syncFromDiskUnlocked();
+      const currentMs = this.now();
+      const record = this.refreshTokens.get(hashToken(input.refreshToken));
+      if (!record) {
         return {
           ok: false,
-          error: "invalid_target",
-          description: "Requested resource does not match this server.",
+          error: "invalid_grant",
+          description: "Refresh token is invalid.",
         };
       }
-    }
 
-    if (!matchesResourceAudience(record.resource, input.publicOrigin)) {
+      if (record.used) {
+        if (this.revokeFamily(record.familyId)) {
+          await this.persistUnlocked();
+        }
+        return {
+          ok: false,
+          error: "invalid_grant",
+          description: "Refresh token has already been used.",
+        };
+      }
+
+      if (record.revoked || record.expiresAtMs <= currentMs) {
+        return {
+          ok: false,
+          error: "invalid_grant",
+          description: "Refresh token is expired or revoked.",
+        };
+      }
+
+      if (record.clientId !== input.clientId) {
+        return {
+          ok: false,
+          error: "invalid_grant",
+          description: "Refresh token was not issued to this client.",
+        };
+      }
+
+      if (input.resource !== undefined && input.resource.length > 0) {
+        if (
+          !matchesResourceAudience(input.resource, input.publicOrigin) ||
+          canonicalResourceUrl(input.publicOrigin) !== record.resource
+        ) {
+          return {
+            ok: false,
+            error: "invalid_target",
+            description: "Requested resource does not match this server.",
+          };
+        }
+      }
+
+      if (!matchesResourceAudience(record.resource, input.publicOrigin)) {
+        return {
+          ok: false,
+          error: "invalid_grant",
+          description: "Refresh token audience does not match this server.",
+        };
+      }
+
+      record.used = true;
+
+      const accessToken = generateOpaqueToken(32);
+      const refreshToken = generateOpaqueToken(32);
+      const accessHash = hashToken(accessToken);
+      const refreshHash = hashToken(refreshToken);
+
+      this.accessTokens.set(accessHash, {
+        tokenHash: accessHash,
+        clientId: record.clientId,
+        resource: record.resource,
+        scopes: [...record.scopes],
+        familyId: record.familyId,
+        issuedAtMs: currentMs,
+        expiresAtMs: currentMs + input.accessTokenTtlSeconds * 1000,
+        revoked: false,
+      });
+
+      this.refreshTokens.set(refreshHash, {
+        tokenHash: refreshHash,
+        clientId: record.clientId,
+        resource: record.resource,
+        scopes: [...record.scopes],
+        familyId: record.familyId,
+        issuedAtMs: currentMs,
+        expiresAtMs: currentMs + input.refreshTokenTtlSeconds * 1000,
+        used: false,
+        revoked: false,
+      });
+
+      await this.persistUnlocked();
       return {
-        ok: false,
-        error: "invalid_grant",
-        description: "Refresh token audience does not match this server.",
+        ok: true,
+        accessToken,
+        refreshToken,
+        expiresIn: input.accessTokenTtlSeconds,
       };
-    }
-
-    // Mark used synchronously before awaiting disk persistence to prevent concurrent double-use.
-    record.used = true;
-
-    const accessToken = generateOpaqueToken(32);
-    const refreshToken = generateOpaqueToken(32);
-    const accessHash = hashToken(accessToken);
-    const refreshHash = hashToken(refreshToken);
-
-    this.accessTokens.set(accessHash, {
-      tokenHash: accessHash,
-      clientId: record.clientId,
-      resource: record.resource,
-      scopes: [...record.scopes],
-      familyId: record.familyId,
-      issuedAtMs: currentMs,
-      expiresAtMs: currentMs + input.accessTokenTtlSeconds * 1000,
-      revoked: false,
     });
-
-    this.refreshTokens.set(refreshHash, {
-      tokenHash: refreshHash,
-      clientId: record.clientId,
-      resource: record.resource,
-      scopes: [...record.scopes],
-      familyId: record.familyId,
-      issuedAtMs: currentMs,
-      expiresAtMs: currentMs + input.refreshTokenTtlSeconds * 1000,
-      used: false,
-      revoked: false,
-    });
-
-    await this.persist();
-    return {
-      ok: true,
-      accessToken,
-      refreshToken,
-      expiresIn: input.accessTokenTtlSeconds,
-    };
   }
 
   async close(): Promise<void> {
-    await this.writeQueue;
+    await this.operationQueue;
   }
 }

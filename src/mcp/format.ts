@@ -13,15 +13,17 @@ import type {
   T3PrSafeAction,
   T3PullRequestCommentResult,
   T3PullRequestDetail,
+  T3PullRequestMergeMethod,
+  T3PullRequestMergeResult,
   T3PullRequestWatchResult,
   T3SendMessageResult,
   T3ThreadDetail,
   T3ThreadSummary,
 } from "../contracts.js";
 
-export const CONCISE_SNIPPET_MAX = 220;
-export const CONCISE_TOTAL_MAX = 1200;
-export const VERBOSE_TOTAL_MAX = 4000;
+const CONCISE_SNIPPET_MAX = 220;
+const CONCISE_TOTAL_MAX = 1200;
+const VERBOSE_TOTAL_MAX = 4000;
 
 const FENCED_CODE_BLOCK_RE = /```[\s\S]*?(?:```|$)/g;
 const STACK_FRAME_RE = /^\s*at\s+(?:.+?\s+\()?(?:[^\s)]+:\d+(?::\d+)?|native|<anonymous>)\)?\s*$/;
@@ -29,6 +31,7 @@ const SIMPLE_STACK_FRAME_RE = /^\s{2,}at\s+\S+/;
 const MARKDOWN_LINK_RE = /\[([^\]]+)\]\((?:https?|t3):\/\/[^)]+\)/g;
 const RAW_URL_RE = /\b(?:https?|t3):\/\/[^\s)>]+/gi;
 const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+const COMMIT_SHA_RE = /\b[0-9a-f]{40}\b/gi;
 const INTERNAL_ID_RE = /\b(?:mcp:launch|thread|run|proj|msg|item):[A-Za-z0-9._:-]+\b/gi;
 
 export interface SanitizeOptions {
@@ -37,7 +40,7 @@ export interface SanitizeOptions {
   maxLength?: number;
 }
 
-export function boundText(text: string, maxLength: number): string {
+function boundText(text: string, maxLength: number): string {
   if (maxLength <= 0) {
     return "";
   }
@@ -82,6 +85,7 @@ export function sanitizeSpokenText(
     text = text.replace(MARKDOWN_LINK_RE, "$1");
     text = text.replace(RAW_URL_RE, "");
     text = text.replace(UUID_RE, "");
+    text = text.replace(COMMIT_SHA_RE, "");
     text = text.replace(INTERNAL_ID_RE, "");
     text = text.replace(/\(\s*\)|\[\s*\]/g, "");
   }
@@ -534,4 +538,63 @@ export function formatPrAction(
 
   const comment = result as T3PullRequestCommentResult;
   return `Posted comment on PR #${comment.number} in ${comment.repository}.`;
+}
+
+function formatPullRequestLabel(number: number, rawTitle: string): string {
+  const title = sanitizeSpokenText(rawTitle, {
+    verbose: false,
+    includeIds: false,
+    maxLength: 100,
+  });
+  return title ? `PR #${number} "${title}"` : `PR #${number}`;
+}
+
+export function formatMergePullRequest(
+  detail: T3PullRequestDetail,
+  result: T3PullRequestMergeResult,
+  method: T3PullRequestMergeMethod,
+): string {
+  const label = formatPullRequestLabel(result.number, detail.title);
+  if (result.state === "merged") {
+    return `Merged ${label} using ${method}.`;
+  }
+  if (result.state === "open") {
+    return `Queued ${label} to merge using ${method}. It is still open while checks finish.`;
+  }
+  return `${label} was not merged because it is closed.`;
+}
+
+export function formatMergePullRequestBlocked(
+  detail: T3PullRequestDetail,
+  reason: "not_open" | "draft" | "missing_head_sha",
+): string {
+  const label = formatPullRequestLabel(detail.number, detail.title);
+  if (reason === "not_open") {
+    if (detail.state === "merged") {
+      return `${label} is already merged.`;
+    }
+    return `${label} is ${detail.state} and cannot be merged.`;
+  }
+  if (reason === "draft") {
+    return `${label} is still a draft and cannot be merged.`;
+  }
+  return `${label} has no head commit available to merge safely.`;
+}
+
+export function formatMergePullRequestError(
+  detail: T3PullRequestDetail,
+  error: unknown,
+): string {
+  const label = formatPullRequestLabel(detail.number, detail.title);
+  const raw =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : "";
+  if (/\bhead\b.*\b(moved|changed|mismatch|out of date)\b|expectedHeadSha/i.test(raw)) {
+    return `Could not merge ${label} because new commits were pushed while checking it.`;
+  }
+  const reason = formatErrorForVoice(error);
+  return boundText(`Could not merge ${label}: ${reason}`, 280);
 }

@@ -5,14 +5,25 @@ import {
 } from "../config.js";
 import type { CommandRunner, StartServerFn } from "../contracts.js";
 import { runDoctor } from "./doctor.js";
+import { runRevoke } from "./revoke.js";
 import {
   createDefaultCommandRunner,
   type PromptIO,
 } from "./runner.js";
+import { runService } from "./service.js";
 import { runSetup } from "./setup.js";
 
 export { createDefaultCommandRunner, createReadlinePromptIO, type PromptIO } from "./runner.js";
 export { runDoctor, type DoctorDependencies } from "./doctor.js";
+export { runRevoke, type RevokeDependencies } from "./revoke.js";
+export {
+  SERVICE_UNIT_NAME,
+  renderSystemdUnit,
+  resolveSystemdUserDir,
+  runService,
+  type ServiceAction,
+  type ServiceDependencies,
+} from "./service.js";
 export { runSetup, type SetupDependencies } from "./setup.js";
 export {
   buildFunnelCommand,
@@ -30,6 +41,10 @@ export interface CliDependencies {
   fetchFn?: typeof fetch;
   env?: NodeJS.ProcessEnv;
   configDir?: string;
+  platform?: NodeJS.Platform;
+  systemdUserDir?: string;
+  nodePath?: string;
+  entryPath?: string;
 }
 
 const HELP_LINES = [
@@ -39,6 +54,8 @@ const HELP_LINES = [
   "  node dist/bin.js setup    Configure T3 Code, Tailscale Funnel, and approval passphrase",
   "  node dist/bin.js start    Start the local MCP bridge server",
   "  node dist/bin.js doctor   Check configuration, T3 Code, Tailscale Funnel, and discovery endpoints",
+  "  node dist/bin.js revoke   Remove all stored sign-in grants without changing your passphrase",
+  "  node dist/bin.js service  Manage the background service (install | uninstall | status)",
   "  node dist/bin.js --help   Show this help message",
 ];
 
@@ -112,6 +129,26 @@ export async function runCli(
       io: deps.io,
       env,
       configDir,
+    });
+  }
+
+  if (command === "revoke") {
+    return runRevoke({
+      io: deps.io,
+      env,
+      configDir,
+    });
+  }
+
+  if (command === "service") {
+    return runService(argv[1], {
+      runner: deps.runner ?? createDefaultCommandRunner(),
+      io: deps.io,
+      env,
+      platform: deps.platform,
+      systemdUserDir: deps.systemdUserDir,
+      nodePath: deps.nodePath,
+      entryPath: deps.entryPath,
     });
   }
 

@@ -15,6 +15,8 @@ import type {
   T3PingResult,
   T3PullRequestCommentResult,
   T3PullRequestDetail,
+  T3PullRequestMergeMethod,
+  T3PullRequestMergeResult,
   T3PullRequestWatchResult,
   T3SendMessageResult,
   T3ThreadDetail,
@@ -34,7 +36,7 @@ export interface T3McpClientOptions {
   fetchImpl?: typeof fetch;
 }
 
-export class T3McpError extends Error {
+class T3McpError extends Error {
   readonly status?: number;
   readonly code?: string | number;
 
@@ -468,6 +470,18 @@ export class T3McpClient implements T3BackendClient {
   }): Promise<T3PullRequestCommentResult> {
     return this.callTool<T3PullRequestCommentResult>(
       "pull_request_respond",
+      stripUndefined({ ...input }),
+    );
+  }
+
+  async mergePullRequest(input: {
+    number?: number;
+    repository?: string;
+    expectedHeadSha: string;
+    method?: T3PullRequestMergeMethod;
+  }): Promise<T3PullRequestMergeResult> {
+    return this.callTool<T3PullRequestMergeResult>(
+      "pull_request_merge",
       stripUndefined({ ...input }),
     );
   }

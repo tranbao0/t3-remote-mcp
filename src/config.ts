@@ -121,7 +121,7 @@ export function configFilePath(configDir: string): string {
   return path.join(configDir, "config.json");
 }
 
-export async function ensureSecureDir(dirPath: string): Promise<void> {
+async function ensureSecureDir(dirPath: string): Promise<void> {
   await mkdir(dirPath, { recursive: true, mode: 0o700 });
   await chmod(dirPath, 0o700);
 }
@@ -221,6 +221,19 @@ export function canonicalResourceUrl(publicOrigin: string): string {
   return `${normalizePublicOrigin(publicOrigin)}/mcp`;
 }
 
+export function parseOriginPort(origin: string): number | null {
+  try {
+    const parsed = new URL(origin);
+    if (parsed.port) {
+      const port = Number.parseInt(parsed.port, 10);
+      return Number.isInteger(port) ? port : null;
+    }
+    return parsed.protocol === "https:" ? 443 : 80;
+  } catch {
+    return null;
+  }
+}
+
 export function matchesResourceAudience(
   presented: string,
   publicOrigin: string,
@@ -272,10 +285,7 @@ export async function discoverT3McpUrl(
   let rawText: string;
   try {
     rawText = await readFile(runtimePath, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return null;
-    }
+  } catch {
     return null;
   }
 

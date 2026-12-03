@@ -1,8 +1,19 @@
 import { stat } from "node:fs/promises";
-import { configFilePath, loadConfig, resolveConfigDir } from "../config.js";
+import {
+  configFilePath,
+  loadConfig,
+  parseOriginPort,
+  resolveConfigDir,
+} from "../config.js";
 import type { AppConfig, CommandRunner } from "../contracts.js";
+import { oauthStoreFilePath } from "../oauth/store.js";
+import { credentialFilePath } from "../t3/credentials.js";
 import { createDefaultCommandRunner, type PromptIO } from "./runner.js";
-import { formatManualFunnelCommand, inspectTailscale } from "./tailscale.js";
+import {
+  formatManualFunnelCommand,
+  inspectTailscale,
+  normalizeProxyTarget,
+} from "./tailscale.js";
 
 const MCP_PROTOCOL_VERSION = "2025-06-18";
 
@@ -18,27 +29,20 @@ function formatMode(mode: number): string {
   return `0${(mode & 0o777).toString(8).padStart(3, "0")}`;
 }
 
-function normalizeProxyTarget(url: string | null): string | null {
-  if (!url) {
-    return null;
-  }
-  return url.trim().replace(/\/+$/, "");
-}
-
-function parseTargetHttpsPort(publicOrigin: string): number {
-  try {
-    const parsed = new URL(publicOrigin);
-    if (parsed.port) {
-      return Number.parseInt(parsed.port, 10);
-    }
-    return parsed.protocol === "https:" ? 443 : 80;
-  } catch {
-    return 443;
-  }
-}
-
 function writeDefault(line: string): void {
   process.stdout.write(`${line}\n`);
+}
+
+function checkPublicOriginPort(
+  config: AppConfig,
+  write: (line: string) => void,
+): void {
+  const port = parseOriginPort(config.publicOrigin);
+  if (port !== null && port !== 443) {
+    write(
+      `[WARN] Public origin port: ${config.publicOrigin} uses port ${port}. Claude custom connectors require HTTPS port 443.`,
+    );
+  }
 }
 
 async function checkConfigAndPermissions(
@@ -49,12 +53,12 @@ async function checkConfigAndPermissions(
   const filePath = configFilePath(configDir);
 
   let dirMode: number;
-  let fileMode: number;
+  let configMode: number;
   try {
     const dirStat = await stat(configDir);
     const fileStat = await stat(filePath);
     dirMode = dirStat.mode & 0o777;
-    fileMode = fileStat.mode & 0o777;
+    configMode = fileStat.mode & 0o777;
   } catch {
     write(
       `[FAIL] Config: ${filePath} not found. Run "node dist/bin.js setup".`,
@@ -70,14 +74,55 @@ async function checkConfigAndPermissions(
     return { config: null, failed: true };
   }
 
-  if (dirMode !== 0o700 || fileMode !== 0o600) {
+  const badFiles: Array<{ path: string; mode: number }> = [];
+  if (configMode !== 0o600) {
+    badFiles.push({ path: filePath, mode: configMode });
+  }
+
+  const optionalSensitiveFiles = [
+    oauthStoreFilePath(configDir),
+    credentialFilePath(configDir),
+  ];
+  for (const sensitivePath of optionalSensitiveFiles) {
+    try {
+      const fileStat = await stat(sensitivePath);
+      const mode = fileStat.mode & 0o777;
+      if (mode !== 0o600) {
+        badFiles.push({ path: sensitivePath, mode });
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        continue;
+      }
+      write(
+        `[FAIL] Config permissions: cannot stat ${sensitivePath}: ${(error as Error).message}`,
+      );
+      return { config, failed: true };
+    }
+  }
+
+  if (dirMode !== 0o700 || badFiles.length > 0) {
+    const problems: string[] = [];
+    const fixCommands: string[] = [];
+
+    if (dirMode !== 0o700) {
+      problems.push(`dir ${configDir} is ${formatMode(dirMode)} (expected 0700)`);
+      fixCommands.push(`chmod 700 ${configDir}`);
+    }
+    for (const bad of badFiles) {
+      problems.push(`${bad.path} is ${formatMode(bad.mode)} (expected 0600)`);
+    }
+    if (badFiles.length > 0) {
+      fixCommands.push(`chmod 600 ${badFiles.map((bad) => bad.path).join(" ")}`);
+    }
+
     write(
-      `[FAIL] Config permissions: expected dir 0700 and file 0600, found dir ${formatMode(dirMode)} and file ${formatMode(fileMode)}. Run "chmod 700 ${configDir} && chmod 600 ${filePath}".`,
+      `[FAIL] Config permissions: ${problems.join("; ")}. Run "${fixCommands.join(" && ")}".`,
     );
     return { config, failed: true };
   }
 
-  write(`[PASS] Config: ${filePath} loaded (dir 0700, file 0600).`);
+  write(`[PASS] Config: ${filePath} loaded (dir 0700, sensitive files 0600).`);
   return { config, failed: false };
 }
 
@@ -114,29 +159,19 @@ async function checkLocalT3(
       }),
     });
 
-    if (config.t3McpToken) {
-      if (response.status === 200) {
-        write(`[PASS] Local T3: reachable at ${config.t3McpUrl}.`);
-        return false;
-      }
-      if (response.status === 401) {
-        write(
-          `[FAIL] Local T3: credential rejected at ${config.t3McpUrl}. Run "node dist/bin.js setup" to issue a new token.`,
-        );
-        return true;
-      }
-      write(
-        `[FAIL] Local T3: unexpected HTTP ${response.status} from ${config.t3McpUrl}.`,
-      );
-      return true;
-    }
-
     if (response.status === 200) {
       write(`[PASS] Local T3: reachable at ${config.t3McpUrl}.`);
       return false;
     }
 
     if (response.status === 401) {
+      if (config.t3McpToken) {
+        write(
+          `[FAIL] Local T3: credential rejected at ${config.t3McpUrl}. Run "node dist/bin.js setup" to issue a new token.`,
+        );
+        return true;
+      }
+
       const text = await response.text();
       if (text.trim().length > 0) {
         try {
@@ -176,7 +211,7 @@ async function checkTailscaleAndFunnel(
   write: (line: string) => void,
 ): Promise<boolean> {
   const inspection = await inspectTailscale(runner);
-  const targetPort = parseTargetHttpsPort(config.publicOrigin);
+  const targetPort = parseOriginPort(config.publicOrigin) ?? 443;
   const expectedProxy = `http://${config.listenHost}:${config.listenPort}`;
 
   if (!inspection.available) {
@@ -293,6 +328,8 @@ export async function runDoctor(deps?: DoctorDependencies): Promise<number> {
   if (!configCheck.config) {
     return 1;
   }
+
+  checkPublicOriginPort(configCheck.config, write);
 
   let hasFail = configCheck.failed;
   const t3Failed = await checkLocalT3(configCheck.config, fetchFn, write);

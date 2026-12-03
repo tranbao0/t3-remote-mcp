@@ -1,4 +1,5 @@
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -176,6 +177,96 @@ describe("T3CredentialManager", () => {
 
     await expect(manager.getToken()).rejects.toThrow(/401|unauthorized|admin/i);
     expect(mock.authMintCount).toBe(0);
+  });
+
+  it("binds cached credentials to a SHA-256 fingerprint of adminToken and discards mismatched or legacy records", async () => {
+    const mock = await startTrackedMock({ adminToken: "active-admin-token-001" });
+    const configDir = await makeTempDir("t3-cred-fingerprint-");
+    const credPath = credentialFilePath(configDir);
+    const expectedFingerprint = createHash("sha256")
+      .update(mock.adminToken, "utf8")
+      .digest("hex");
+
+    // Same token persists SHA-256 fingerprint (never raw adminToken) and reuses cache.
+    const managerA = new T3CredentialManager({
+      t3McpUrl: mock.mcpUrl,
+      configDir,
+      t3AdminToken: mock.adminToken,
+    });
+    trackClose(() => managerA.close());
+
+    const token1 = await managerA.getToken();
+    expect(mock.authMintCount).toBe(1);
+
+    const rawSaved = await readFile(credPath, "utf8");
+    expect(rawSaved).not.toContain(mock.adminToken);
+    const saved = JSON.parse(rawSaved) as {
+      adminTokenFingerprint?: string;
+      accessToken: string;
+    };
+    expect(saved.adminTokenFingerprint).toBe(expectedFingerprint);
+
+    const managerSame = new T3CredentialManager({
+      t3McpUrl: mock.mcpUrl,
+      configDir,
+      t3AdminToken: mock.adminToken,
+    });
+    trackClose(() => managerSame.close());
+    await expect(managerSame.getToken()).resolves.toBe(token1);
+    expect(mock.authMintCount).toBe(1);
+
+    // Changed adminToken (different fingerprint on the same origin) discards the cached token.
+    const oldFingerprint = createHash("sha256")
+      .update("previous-admin-token-000", "utf8")
+      .digest("hex");
+    await writeFile(
+      credPath,
+      JSON.stringify({
+        t3Origin: mock.url,
+        adminTokenFingerprint: oldFingerprint,
+        accessToken: "stale-token-from-old-admin",
+        issuedAt: Date.now(),
+        expiresAt: Date.now() + 86_400_000,
+      }),
+      { encoding: "utf8", mode: 0o600 },
+    );
+
+    const managerRotated = new T3CredentialManager({
+      t3McpUrl: mock.mcpUrl,
+      configDir,
+      t3AdminToken: mock.adminToken,
+    });
+    trackClose(() => managerRotated.close());
+    const token2 = await managerRotated.getToken();
+    expect(token2).not.toBe("stale-token-from-old-admin");
+    expect(mock.authMintCount).toBe(2);
+
+    // Legacy record without adminTokenFingerprint is discarded and replaced.
+    await writeFile(
+      credPath,
+      JSON.stringify({
+        t3Origin: mock.url,
+        accessToken: "legacy-token-without-fingerprint",
+        issuedAt: Date.now(),
+        expiresAt: Date.now() + 86_400_000,
+      }),
+      { encoding: "utf8", mode: 0o600 },
+    );
+
+    const managerLegacy = new T3CredentialManager({
+      t3McpUrl: mock.mcpUrl,
+      configDir,
+      t3AdminToken: mock.adminToken,
+    });
+    trackClose(() => managerLegacy.close());
+    const token3 = await managerLegacy.getToken();
+    expect(token3).not.toBe("legacy-token-without-fingerprint");
+    expect(mock.authMintCount).toBe(3);
+
+    const refreshedSaved = JSON.parse(await readFile(credPath, "utf8")) as {
+      adminTokenFingerprint?: string;
+    };
+    expect(refreshedSaved.adminTokenFingerprint).toBe(expectedFingerprint);
   });
 });
 

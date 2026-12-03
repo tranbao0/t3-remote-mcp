@@ -8,6 +8,7 @@ import {
   discoverT3McpUrl,
   hashOwnerSecret,
   normalizePublicOrigin,
+  parseOriginPort,
   readStoredConfig,
   resolveConfigDir,
   saveStoredConfig,
@@ -24,6 +25,7 @@ import {
   enableTailscaleFunnel,
   formatManualFunnelCommand,
   inspectTailscale,
+  normalizeProxyTarget,
 } from "./tailscale.js";
 
 const MIN_PASSPHRASE_LENGTH = 12;
@@ -43,26 +45,6 @@ export interface SetupDependencies {
 function nonEmpty(value: string | undefined): string | undefined {
   const trimmed = value?.trim();
   return trimmed && trimmed.length > 0 ? trimmed : undefined;
-}
-
-function normalizeProxyTarget(url: string | null): string | null {
-  if (!url) {
-    return null;
-  }
-  return url.trim().replace(/\/+$/, "");
-}
-
-function parseOriginPort(origin: string): number | null {
-  try {
-    const parsed = new URL(origin);
-    if (parsed.port) {
-      const port = Number.parseInt(parsed.port, 10);
-      return Number.isInteger(port) ? port : null;
-    }
-    return parsed.protocol === "https:" ? 443 : 80;
-  } catch {
-    return null;
-  }
 }
 
 function generatePassphrase(): string {
@@ -306,8 +288,9 @@ export async function runSetup(deps?: SetupDependencies): Promise<number> {
           io.write(
             `Port 443 already forwards to ${tailscale.existingPort443Proxy}.`,
           );
-          io.write("1. Replace port 443");
-          io.write("2. Use port 8443");
+          io.write("Claude custom remote MCP connectors require HTTPS port 443.");
+          io.write("1. Replace port 443 (recommended for Claude)");
+          io.write("2. Use port 8443 (fails before OAuth in Claude custom connectors)");
           io.write("3. Skip Funnel and print the manual command");
           const choice = (await io.ask("Select 1, 2, or 3 [3]: ")).trim() || "3";
 
@@ -328,9 +311,6 @@ export async function runSetup(deps?: SetupDependencies): Promise<number> {
           } else {
             io.write(
               `Run this command to enable Funnel later: ${formatManualFunnelCommand(listenPort, 443)}`,
-            );
-            io.write(
-              `Or use port 8443: ${formatManualFunnelCommand(listenPort, 8443)}`,
             );
           }
         } else {
@@ -387,6 +367,13 @@ export async function runSetup(deps?: SetupDependencies): Promise<number> {
         io.write((error as Error).message);
         return 1;
       }
+    }
+
+    const publicOriginPort = parseOriginPort(publicOrigin);
+    if (publicOriginPort !== null && publicOriginPort !== 443) {
+      io.write(
+        `Warning: port ${publicOriginPort} fails before OAuth in Claude custom connectors. Use port 443 for Claude.`,
+      );
     }
 
     const hadExistingSecret = Boolean(existing?.ownerSecretHash);
