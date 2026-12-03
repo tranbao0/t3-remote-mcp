@@ -1,0 +1,3 @@
+# esbuild resolves its platform binary from optionalDependencies without running postinstall.
+allowBuilds:
+  esbuild: false
