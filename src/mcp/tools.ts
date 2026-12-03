@@ -14,6 +14,9 @@ import {
   formatErrorForVoice,
   formatInterruptThread,
   formatLaunchThread,
+  formatMergePullRequest,
+  formatMergePullRequestBlocked,
+  formatMergePullRequestError,
   formatOrganizeThread,
   formatPrAction,
   formatProjects,
@@ -682,6 +685,62 @@ export function registerT3Tools(
           body,
         });
         return textResult(formatPrAction(action, result));
+      }),
+  );
+
+  server.registerTool(
+    "t3_merge_pull_request",
+    {
+      title: "Merge Pull Request",
+      description:
+        "Merge an open pull request using squash, merge, or rebase.",
+      inputSchema: {
+        number: z.number().int().min(1),
+        repository: z.string().trim().min(1).optional(),
+        method: z.enum(["squash", "merge", "rebase"]).optional(),
+      },
+      annotations: {
+        title: "Merge Pull Request",
+        ...DESTRUCTIVE_ANNOTATIONS,
+      },
+    },
+    async ({ number, repository, method }) =>
+      runTool(async () => {
+        const detail = await backend.readPullRequest({
+          number,
+          repository,
+        });
+
+        if (detail.state !== "open") {
+          return errorResult(formatMergePullRequestBlocked(detail, "not_open"));
+        }
+        if (detail.isDraft) {
+          return errorResult(formatMergePullRequestBlocked(detail, "draft"));
+        }
+        if (!detail.headSha) {
+          return errorResult(
+            formatMergePullRequestBlocked(detail, "missing_head_sha"),
+          );
+        }
+
+        const mergeMethod = method ?? "squash";
+        let merged;
+        try {
+          merged = await backend.mergePullRequest({
+            number: detail.number,
+            repository: repository ?? detail.repository,
+            expectedHeadSha: detail.headSha,
+            method: mergeMethod,
+          });
+        } catch (error) {
+          return errorResult(formatMergePullRequestError(detail, error));
+        }
+
+        const spoken = formatMergePullRequest(detail, merged, mergeMethod);
+        if (merged.state === "closed") {
+          return errorResult(spoken);
+        }
+        return textResult(spoken);
       }),
   );
 }

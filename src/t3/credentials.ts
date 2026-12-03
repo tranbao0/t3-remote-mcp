@@ -5,13 +5,14 @@ import { z } from "zod";
 import { writeSecureJsonFile } from "../config.js";
 import type { T3CredentialProvider } from "../contracts.js";
 
-export const DEFAULT_RENEW_WINDOW_SECONDS = 3600;
+const DEFAULT_RENEW_WINDOW_SECONDS = 3600;
 const OAUTH_CLIENT_NAME = "t3-remote-mcp";
 const OAUTH_REDIRECT_URI = "http://127.0.0.1/callback";
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 
 const cachedCredentialSchema = z.object({
   t3Origin: z.string().min(1),
+  adminTokenFingerprint: z.string().regex(/^[0-9a-f]{64}$/),
   accessToken: z.string().min(1),
   expiresAt: z.number().finite(),
   issuedAt: z.number().finite(),
@@ -64,6 +65,10 @@ export function credentialFilePath(configDir: string): string {
   return path.join(configDir, "t3-credential.json");
 }
 
+function fingerprintAdminToken(adminToken: string): string {
+  return createHash("sha256").update(adminToken, "utf8").digest("hex");
+}
+
 function normalizeResourceUrl(rawUrl: string): { origin: string; resourceUrl: string } {
   const trimmed = rawUrl.trim().replace(/\/+$/, "");
   const parsed = new URL(trimmed);
@@ -109,6 +114,7 @@ export class T3CredentialManager implements T3CredentialProvider {
   private readonly resourceUrl: string;
   private readonly configDir: string;
   private readonly t3AdminToken?: string;
+  private readonly adminTokenFingerprint?: string;
   private readonly t3McpToken?: string;
   private readonly renewWindowMs: number;
   private readonly requestTimeoutMs: number;
@@ -133,6 +139,9 @@ export class T3CredentialManager implements T3CredentialProvider {
     this.resourceUrl = resourceUrl;
     this.configDir = options.configDir;
     this.t3AdminToken = options.t3AdminToken;
+    this.adminTokenFingerprint = options.t3AdminToken
+      ? fingerprintAdminToken(options.t3AdminToken)
+      : undefined;
     this.t3McpToken = options.t3McpToken;
     this.renewWindowMs =
       (options.renewWindowSeconds ?? DEFAULT_RENEW_WINDOW_SECONDS) * 1000;
@@ -193,11 +202,16 @@ export class T3CredentialManager implements T3CredentialProvider {
   private isFresh(credential: CachedCredential): boolean {
     return (
       credential.t3Origin === this.t3Origin &&
+      credential.adminTokenFingerprint === this.adminTokenFingerprint &&
       credential.expiresAt - this.now() > this.renewWindowMs
     );
   }
 
   private async readCachedFromDisk(): Promise<CachedCredential | null> {
+    if (!this.adminTokenFingerprint) {
+      return null;
+    }
+
     const filePath = credentialFilePath(this.configDir);
     let raw: string;
     try {
@@ -214,7 +228,11 @@ export class T3CredentialManager implements T3CredentialProvider {
     }
 
     const parsed = cachedCredentialSchema.safeParse(parsedJson);
-    if (!parsed.success || parsed.data.t3Origin !== this.t3Origin) {
+    if (
+      !parsed.success ||
+      parsed.data.t3Origin !== this.t3Origin ||
+      parsed.data.adminTokenFingerprint !== this.adminTokenFingerprint
+    ) {
       return null;
     }
     return parsed.data;
@@ -391,6 +409,7 @@ export class T3CredentialManager implements T3CredentialProvider {
     const issuedAt = this.now();
     const record: CachedCredential = {
       t3Origin: this.t3Origin,
+      adminTokenFingerprint: fingerprintAdminToken(adminToken),
       accessToken: tokenPayload.access_token,
       issuedAt,
       expiresAt: issuedAt + tokenPayload.expires_in * 1000,

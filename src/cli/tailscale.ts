@@ -136,6 +136,13 @@ function isMissingBinaryResult(exitCode: number, stderr: string): boolean {
   return false;
 }
 
+export function normalizeProxyTarget(url: string | null): string | null {
+  if (!url) {
+    return null;
+  }
+  return url.trim().replace(/\/+$/, "");
+}
+
 export function buildFunnelCommand(localPort: number, httpsPort = 443): string[] {
   return [
     "funnel",

@@ -830,6 +830,9 @@ describe("setup command", () => {
     const output = prompt.lines.join("\n");
     expect(output).toContain("http://127.0.0.1:3774");
     expect(output).toContain("https://demo-box.tail-example.ts.net:8443/mcp");
+    expect(output).toMatch(/443/);
+    expect(output).toMatch(/recommended for Claude/i);
+    expect(output).toMatch(/Warning:.*8443.*443/i);
     expect(output).not.toContain("mock-admin-token-443");
   });
 
@@ -1371,6 +1374,164 @@ describe("doctor command", () => {
     expect(output).toContain("0644");
     expect(output).toMatch(/Local T3/i);
     expect(output).toMatch(/Tailscale Funnel/i);
+  });
+
+  it("warns when publicOrigin uses a port other than 443", async () => {
+    const configDir = await makeTempDir("t3-remote-mcp-doctor-port8443-");
+    await saveStoredConfig(configDir, {
+      publicOrigin: "https://demo-box.tail-example.ts.net:8443",
+      listenHost: "127.0.0.1",
+      listenPort: 4123,
+      t3McpUrl: "http://127.0.0.1:3774/mcp",
+      t3AdminToken: "mock-admin-token",
+      ownerSecretHash: hashOwnerSecret("doctor-passphrase-123"),
+    });
+
+    const runner: CommandRunner = async (_command, args) => {
+      if (args[0] === "status") {
+        return {
+          exitCode: 0,
+          stdout: makeTailscaleStatusJson({
+            certDomains: ["demo-box.tail-example.ts.net"],
+          }),
+          stderr: "",
+        };
+      }
+      return {
+        exitCode: 0,
+        stdout: makeTailscaleFunnelStatusJson({
+          port: 8443,
+          proxy: "http://127.0.0.1:4123",
+          allowFunnel: true,
+        }),
+        stderr: "",
+      };
+    };
+
+    const fetchFn = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "http://127.0.0.1:3774/mcp") {
+        return new Response(
+          JSON.stringify({
+            error: "invalid_mcp_credential",
+            message: "A valid T3 Code MCP credential is required.",
+          }),
+          { status: 401, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    const prompt = createMockPromptIO([]);
+    const exitCode = await runDoctor({
+      configDir,
+      env: {},
+      runner,
+      fetchFn,
+      io: prompt.io,
+    });
+
+    expect(exitCode).toBe(0);
+    const output = prompt.lines.join("\n");
+    expect(output).toMatch(/\[WARN\].*8443.*443/i);
+  });
+
+  it("reports [FAIL] when oauth-store.json or t3-credential.json has loose permissions", async () => {
+    const configDir = await makeTempDir("t3-remote-mcp-doctor-secrets-");
+    await saveStoredConfig(configDir, {
+      publicOrigin: "https://demo-box.tail-example.ts.net",
+      listenHost: "127.0.0.1",
+      listenPort: 4123,
+      t3McpUrl: "http://127.0.0.1:3774/mcp",
+      t3AdminToken: "mock-admin-token",
+      ownerSecretHash: hashOwnerSecret("doctor-passphrase-123"),
+    });
+
+    const oauthStorePath = path.join(configDir, "oauth-store.json");
+    const credPath = credentialFilePath(configDir);
+    await writeFile(oauthStorePath, "{}\n", { encoding: "utf8", mode: 0o600 });
+    await writeFile(credPath, "{}\n", { encoding: "utf8", mode: 0o600 });
+    await chmod(oauthStorePath, 0o644);
+
+    const runner: CommandRunner = async (_command, args) => {
+      if (args[0] === "status") {
+        return {
+          exitCode: 0,
+          stdout: makeTailscaleStatusJson({
+            certDomains: ["demo-box.tail-example.ts.net"],
+          }),
+          stderr: "",
+        };
+      }
+      return {
+        exitCode: 0,
+        stdout: makeTailscaleFunnelStatusJson({
+          port: 443,
+          proxy: "http://127.0.0.1:4123",
+          allowFunnel: true,
+        }),
+        stderr: "",
+      };
+    };
+
+    const fetchFn = vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "http://127.0.0.1:3774/mcp") {
+        return new Response(
+          JSON.stringify({
+            error: "invalid_mcp_credential",
+            message: "A valid T3 Code MCP credential is required.",
+          }),
+          { status: 401, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+
+    const promptOauth = createMockPromptIO([]);
+    const exitOauth = await runDoctor({
+      configDir,
+      env: {},
+      runner,
+      fetchFn,
+      io: promptOauth.io,
+    });
+    expect(exitOauth).toBe(1);
+    expect(promptOauth.lines.join("\n")).toContain("oauth-store.json");
+    expect(promptOauth.lines.join("\n")).toContain("0644");
+
+    await chmod(oauthStorePath, 0o600);
+    await chmod(credPath, 0o644);
+
+    const promptCred = createMockPromptIO([]);
+    const exitCred = await runDoctor({
+      configDir,
+      env: {},
+      runner,
+      fetchFn,
+      io: promptCred.io,
+    });
+    expect(exitCred).toBe(1);
+    expect(promptCred.lines.join("\n")).toContain("t3-credential.json");
+    expect(promptCred.lines.join("\n")).toContain("0644");
+
+    await chmod(credPath, 0o600);
+
+    const promptOk = createMockPromptIO([]);
+    const exitOk = await runDoctor({
+      configDir,
+      env: {},
+      runner,
+      fetchFn,
+      io: promptOk.io,
+    });
+    expect(exitOk).toBe(0);
+    expect(promptOk.lines.join("\n")).not.toContain("[FAIL]");
   });
 });
 

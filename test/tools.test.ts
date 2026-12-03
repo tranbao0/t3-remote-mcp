@@ -213,13 +213,14 @@ describe("voice output formatter", () => {
 });
 
 describe("MCP tools and stateless bridge", () => {
-  it("registers all 11 tools with exact MCP annotations", async () => {
+  it("registers all 12 tools with exact MCP annotations", async () => {
     const harness = await startBridgeHarness();
     const list = await harness.rpc<{
       tools: Array<{
         name: string;
         inputSchema?: {
           properties?: Record<string, { enum?: string[]; type?: string }>;
+          required?: string[];
         };
         annotations?: {
           readOnlyHint?: boolean;
@@ -231,7 +232,7 @@ describe("MCP tools and stateless bridge", () => {
     }>("tools/list");
 
     const byName = new Map(list.tools.map((tool) => [tool.name, tool]));
-    expect(byName.size).toBe(11);
+    expect(byName.size).toBe(12);
 
     const readOnlyTools = [
       "t3_brief",
@@ -265,12 +266,14 @@ describe("MCP tools and stateless bridge", () => {
       });
     }
 
-    expect(byName.get("t3_interrupt_thread")?.annotations).toMatchObject({
-      readOnlyHint: false,
-      destructiveHint: true,
-      idempotentHint: false,
-      openWorldHint: false,
-    });
+    for (const name of ["t3_interrupt_thread", "t3_merge_pull_request"]) {
+      expect(byName.get(name)?.annotations).toMatchObject({
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      });
+    }
 
     expect(byName.get("t3_send_message")?.inputSchema?.properties?.mode?.enum).toEqual([
       "auto",
@@ -280,6 +283,17 @@ describe("MCP tools and stateless bridge", () => {
     expect(
       byName.get("t3_interrupt_thread")?.inputSchema?.properties?.message,
     ).toBeDefined();
+
+    const mergeSchema = byName.get("t3_merge_pull_request")?.inputSchema;
+    expect(mergeSchema?.required).toEqual(["number"]);
+    expect(mergeSchema?.properties?.method?.enum).toEqual([
+      "squash",
+      "merge",
+      "rebase",
+    ]);
+    expect(mergeSchema?.properties?.auto).toBeUndefined();
+    expect(mergeSchema?.properties?.stack).toBeUndefined();
+    expect(mergeSchema?.properties?.expectedHeadSha).toBeUndefined();
   });
 
   it("handles t3_brief, t3_list_projects, t3_list_threads, and t3_read_thread", async () => {
@@ -579,6 +593,171 @@ describe("MCP tools and stateless bridge", () => {
         body: "Looks good after the lint fix.",
       },
     });
+  });
+
+  it("handles t3_merge_pull_request by reading headSha and merging with squash by default", async () => {
+    const harness = await startBridgeHarness();
+    const headSha = "0123456789abcdef0123456789abcdef01234567";
+    harness.mock.setPullRequestOverride({ headSha });
+
+    const merged = await harness.callTool("t3_merge_pull_request", {
+      number: 42,
+      repository: "example/alpha-app",
+    });
+    expect(merged.isError).toBe(false);
+    expect(merged.text).toContain("#42");
+    expect(merged.text).toContain("Fix login redirect validation");
+    expect(merged.text.toLowerCase()).toContain("squash");
+    expect(merged.text).not.toContain(headSha);
+    expect(merged.text).not.toContain("https://");
+
+    const readCall = harness.mock.calls.at(-2);
+    const mergeCall = harness.mock.calls.at(-1);
+    expect(readCall).toMatchObject({
+      name: "pull_request_read",
+      arguments: {
+        number: 42,
+        repository: "example/alpha-app",
+      },
+    });
+    expect(mergeCall).toMatchObject({
+      name: "pull_request_merge",
+      arguments: {
+        number: 42,
+        repository: "example/alpha-app",
+        expectedHeadSha: headSha,
+        method: "squash",
+      },
+    });
+
+    const rebased = await harness.callTool("t3_merge_pull_request", {
+      number: 42,
+      method: "rebase",
+    });
+    expect(rebased.isError).toBe(false);
+    expect(rebased.text.toLowerCase()).toContain("rebase");
+    expect(harness.mock.calls.at(-1)).toMatchObject({
+      name: "pull_request_merge",
+      arguments: {
+        number: 42,
+        repository: "example/alpha-app",
+        expectedHeadSha: headSha,
+        method: "rebase",
+      },
+    });
+
+    const callsBeforeInvalid = harness.mock.calls.length;
+    const badMethod = await harness.rpcRaw("tools/call", {
+      name: "t3_merge_pull_request",
+      arguments: {
+        number: 42,
+        method: "fast-forward",
+      },
+    });
+    expect(
+      badMethod.error !== undefined || Boolean(badMethod.result?.isError),
+    ).toBe(true);
+    expect(harness.mock.calls).toHaveLength(callsBeforeInvalid);
+  });
+
+  it("refuses t3_merge_pull_request when the pull request is not open, is a draft, or lacks headSha", async () => {
+    const harness = await startBridgeHarness();
+
+    harness.mock.setPullRequestOverride({ state: "closed", isDraft: false });
+    const closed = await harness.callTool("t3_merge_pull_request", {
+      number: 42,
+      repository: "example/alpha-app",
+    });
+    expect(closed.isError).toBe(true);
+    expect(closed.text.toLowerCase()).toContain("closed");
+
+    harness.mock.setPullRequestOverride({ state: "merged", isDraft: false });
+    const alreadyMerged = await harness.callTool("t3_merge_pull_request", {
+      number: 42,
+      repository: "example/alpha-app",
+    });
+    expect(alreadyMerged.isError).toBe(true);
+    expect(alreadyMerged.text.toLowerCase()).toContain("already merged");
+
+    harness.mock.setPullRequestOverride({ state: "open", isDraft: true });
+    const draft = await harness.callTool("t3_merge_pull_request", {
+      number: 42,
+      repository: "example/alpha-app",
+    });
+    expect(draft.isError).toBe(true);
+    expect(draft.text.toLowerCase()).toContain("draft");
+
+    harness.mock.setPullRequestOverride({
+      state: "open",
+      isDraft: false,
+      headSha: null,
+    });
+    const noSha = await harness.callTool("t3_merge_pull_request", {
+      number: 42,
+      repository: "example/alpha-app",
+    });
+    expect(noSha.isError).toBe(true);
+    expect(noSha.text.toLowerCase()).toContain("head commit");
+
+    expect(
+      harness.mock.calls.filter((c) => c.name === "pull_request_merge"),
+    ).toHaveLength(0);
+  });
+
+  it("sanitizes t3_merge_pull_request titles and returns concise spoken errors without retrying on refusal", async () => {
+    const harness = await startBridgeHarness();
+    const shaA = "0123456789abcdef0123456789abcdef01234567";
+    const shaB = "fedcba9876543210fedcba9876543210fedcba98";
+
+    harness.mock.setPullRequestOverride({
+      headSha: shaA,
+      title: "Fix auth https://example.test/pr/42\n```sh\necho secret\n```",
+    });
+    const sanitized = await harness.callTool("t3_merge_pull_request", {
+      number: 42,
+      repository: "example/alpha-app",
+    });
+    expect(sanitized.isError).toBe(false);
+    expect(sanitized.text).toContain("Fix auth");
+    expect(sanitized.text).not.toContain("https://example.test/pr/42");
+    expect(sanitized.text).not.toContain("echo secret");
+
+    harness.mock.setPullRequestOverride({ headSha: shaA });
+    harness.mock.setToolFailure(
+      "pull_request_merge",
+      "Required check lint failed at https://github.example.test/runs/1\n    at mergePr (/workspace/server/pr.ts:20:5)",
+    );
+    const mergeCallsBefore = harness.mock.calls.filter(
+      (c) => c.name === "pull_request_merge",
+    ).length;
+    const failedChecks = await harness.callTool("t3_merge_pull_request", {
+      number: 42,
+      repository: "example/alpha-app",
+    });
+    expect(failedChecks.isError).toBe(true);
+    expect(failedChecks.text).toContain("#42");
+    expect(failedChecks.text).toContain("Required check lint failed");
+    expect(failedChecks.text).not.toContain("https://");
+    expect(failedChecks.text).not.toContain("at mergePr");
+    expect(
+      harness.mock.calls.filter((c) => c.name === "pull_request_merge"),
+    ).toHaveLength(mergeCallsBefore + 1);
+
+    harness.mock.setToolFailure(
+      "pull_request_merge",
+      `Head moved from ${shaA} to ${shaB}.`,
+    );
+    const movedHead = await harness.callTool("t3_merge_pull_request", {
+      number: 42,
+      repository: "example/alpha-app",
+    });
+    expect(movedHead.isError).toBe(true);
+    expect(movedHead.text).toContain("#42");
+    expect(movedHead.text).not.toContain(shaA);
+    expect(movedHead.text).not.toContain(shaB);
+    expect(
+      harness.mock.calls.filter((c) => c.name === "pull_request_merge"),
+    ).toHaveLength(mergeCallsBefore + 2);
   });
 
   it("returns concise spoken errors without stack traces when T3 backend fails", async () => {

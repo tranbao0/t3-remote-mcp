@@ -19,9 +19,15 @@ export type {
   CreateOAuthRouterOptions,
   OAuthRouterHandle,
 } from "./router.js";
-export { OAuthStore, generateOpaqueToken, hashToken } from "./store.js";
+export {
+  OAuthStore,
+  generateOpaqueToken,
+  hashToken,
+  oauthStoreFilePath,
+} from "./store.js";
 export type {
   AccessTokenRecord,
+  ClearedGrantsCount,
   IssuedTokenPair,
   OAuthClientRecord,
   OAuthStoreOptions,

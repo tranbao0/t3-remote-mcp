@@ -292,6 +292,16 @@ export interface T3PullRequestCommentResult {
   resolved: boolean | null;
 }
 
+export type T3PullRequestMergeMethod = "squash" | "merge" | "rebase";
+
+export interface T3PullRequestMergeResult {
+  host: string;
+  repository: string;
+  number: number;
+  url: string;
+  state: T3PullRequestState;
+}
+
 export type T3SendMode = "auto" | "queue" | "steer" | "restart";
 
 export type T3OrganizeAction =
@@ -470,6 +480,12 @@ export interface T3BackendClient {
     body?: string;
     resolved?: boolean;
   }): Promise<T3PullRequestCommentResult>;
+  mergePullRequest(input: {
+    number?: number;
+    repository?: string;
+    expectedHeadSha: string;
+    method?: T3PullRequestMergeMethod;
+  }): Promise<T3PullRequestMergeResult>;
   ping(): Promise<T3PingResult>;
   close(): Promise<void>;
 }

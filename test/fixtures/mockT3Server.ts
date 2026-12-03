@@ -15,6 +15,7 @@ import type {
   T3Project,
   T3PullRequestCommentResult,
   T3PullRequestDetail,
+  T3PullRequestMergeResult,
   T3PullRequestWatchResult,
   T3SendMessageResult,
   T3ThreadDetail,
@@ -51,6 +52,7 @@ export interface MockT3ServerHandle {
   setSessionExpiredOnce(): void;
   setAlwaysFailSession(enabled: boolean): void;
   setToolFailure(toolName: string, message: string | null): void;
+  setPullRequestOverride(override: Partial<T3PullRequestDetail> | null): void;
   close(): Promise<void>;
 }
 
@@ -307,6 +309,7 @@ export async function startMockT3Server(
   const validMcpTokens = new Set<string>([directMcpToken]);
   const validSessions = new Set<string>();
   const toolFailures = new Map<string, string>();
+  let pullRequestOverride: Partial<T3PullRequestDetail> | null = null;
 
   let clientSeq = 0;
   let csrfSeq = 0;
@@ -761,6 +764,7 @@ export async function startMockT3Server(
             { name: "watch_pull_request" },
             { name: "unwatch_pull_request" },
             { name: "pull_request_respond" },
+            { name: "pull_request_merge" },
           ],
         },
       });
@@ -1114,6 +1118,7 @@ export async function startMockT3Server(
               required: true,
             },
           ],
+          ...(pullRequestOverride ?? {}),
         };
         return mcpToolSuccess(result);
       }
@@ -1217,6 +1222,36 @@ export async function startMockT3Server(
         return mcpToolSuccess(result);
       }
 
+      case "pull_request_merge": {
+        if (
+          typeof args.expectedHeadSha !== "string" ||
+          args.expectedHeadSha.trim().length === 0
+        ) {
+          return mcpToolError("invalid_params", "expectedHeadSha is required.");
+        }
+        const currentSha =
+          pullRequestOverride && "headSha" in pullRequestOverride
+            ? pullRequestOverride.headSha
+            : "abc1234";
+        if (currentSha && args.expectedHeadSha !== currentSha) {
+          return mcpToolError(
+            "head_moved",
+            `Head moved from ${args.expectedHeadSha} to ${currentSha}.`,
+          );
+        }
+        const num = typeof args.number === "number" ? args.number : 42;
+        const repo =
+          typeof args.repository === "string" ? args.repository : "example/alpha-app";
+        const result: T3PullRequestMergeResult = {
+          host: "github.example.test",
+          repository: repo,
+          number: num,
+          url: `https://github.example.test/${repo}/pull/${num}`,
+          state: "merged",
+        };
+        return mcpToolSuccess(result);
+      }
+
       default:
         return mcpToolError("unknown_tool", `Unknown tool: ${name}`);
     }
@@ -1261,6 +1296,9 @@ export async function startMockT3Server(
       } else {
         toolFailures.set(toolName, message);
       }
+    },
+    setPullRequestOverride(override: Partial<T3PullRequestDetail> | null) {
+      pullRequestOverride = override;
     },
     async close() {
       await new Promise<void>((resolve, reject) => {

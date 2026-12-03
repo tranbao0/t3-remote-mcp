@@ -4,6 +4,25 @@
   "private": false,
   "type": "module",
   "description": "Remote MCP bridge for T3 Code with OAuth 2.1 authentication",
+  "license": "MIT",
+  "homepage": "https://github.com/tranbao0/t3-remote-mcp#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tranbao0/t3-remote-mcp.git"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "t3-code",
+    "oauth",
+    "tailscale",
+    "voice"
+  ],
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
   "engines": {
     "node": ">=22.0.0"
   },

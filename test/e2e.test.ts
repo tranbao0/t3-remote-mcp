@@ -417,7 +417,7 @@ describe("connector access across restarts", () => {
 });
 
 describe("end-to-end bridge server", () => {
-  it("completes discovery, OAuth 2.1, all 11 MCP tools, refresh rotation, and replay revocation", async () => {
+  it("completes discovery, OAuth 2.1, all 12 MCP tools, refresh rotation, and replay revocation", async () => {
     const mockT3 = await startMockT3Server();
     trackClose(() => mockT3.close());
 
@@ -532,7 +532,7 @@ describe("end-to-end bridge server", () => {
     };
     expect(initPayload.result.serverInfo.name).toBe("t3-remote-mcp");
 
-    // 6. Authenticated MCP: tools/list and annotations for all 11 tools
+    // 6. Authenticated MCP: tools/list and annotations for all 12 tools
     const listRes = await postMcpRpc(server.url, "tools/list", {
       token: tokens.accessToken,
     });
@@ -567,6 +567,7 @@ describe("end-to-end bridge server", () => {
       t3_organize_thread: { readOnlyHint: false, destructiveHint: false },
       t3_pr_action: { readOnlyHint: false, destructiveHint: false },
       t3_interrupt_thread: { readOnlyHint: false, destructiveHint: true },
+      t3_merge_pull_request: { readOnlyHint: false, destructiveHint: true },
     };
 
     expect(toolsByName.size).toBe(Object.keys(expectedAnnotations).length);
@@ -577,7 +578,7 @@ describe("end-to-end bridge server", () => {
       expect(tool?.annotations?.destructiveHint).toBe(expected.destructiveHint);
     }
 
-    // 7. Authenticated MCP: call all 11 tools against mock T3
+    // 7. Authenticated MCP: call all 12 tools against mock T3
     const brief = await callMcpTool(server.url, tokens.accessToken, "t3_brief");
     expect(brief.isError).toBe(false);
     expect(brief.text).toContain("Fix login redirect");
@@ -734,6 +735,28 @@ describe("end-to-end bridge server", () => {
     );
     expect(prAction.isError).toBe(false);
     expect(prAction.text.toLowerCase()).toContain("rerun");
+
+    const mergedPr = await callMcpTool(
+      server.url,
+      tokens.accessToken,
+      "t3_merge_pull_request",
+      {
+        number: 42,
+        repository: "example/alpha-app",
+      },
+    );
+    expect(mergedPr.isError).toBe(false);
+    expect(mergedPr.text).toContain("#42");
+    expect(mergedPr.text.toLowerCase()).toContain("squash");
+    expect(mockT3.calls.at(-1)).toMatchObject({
+      name: "pull_request_merge",
+      arguments: {
+        number: 42,
+        repository: "example/alpha-app",
+        expectedHeadSha: "abc1234",
+        method: "squash",
+      },
+    });
 
     const interrupted = await callMcpTool(
       server.url,

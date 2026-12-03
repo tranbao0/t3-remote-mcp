@@ -27,6 +27,7 @@ const MAX_PENDING_CLIENTS_TOTAL = 256;
 const MAX_PENDING_APPROVALS_PER_SOURCE = 8;
 const MAX_PENDING_APPROVALS_TOTAL = 256;
 const MAX_REGISTRATIONS_PER_WINDOW = 20;
+const MAX_REVOCATIONS_PER_WINDOW = 30;
 const MAX_AUTH_CODES = 256;
 const MAX_REDIRECT_URIS = 20;
 const MAX_CLIENT_NAME_LENGTH = 120;
@@ -312,6 +313,11 @@ export function createOAuthRouter(
     windowMs: config.authRateLimitWindowMs,
     now,
   });
+  const revokeRateLimiter = new AuthRateLimiter({
+    maxAttempts: MAX_REVOCATIONS_PER_WINDOW,
+    windowMs: config.authRateLimitWindowMs,
+    now,
+  });
   const authCodes = new Map<string, AuthorizationCodeRecord>();
 
   const sweepEphemeralState = () => {
@@ -325,6 +331,7 @@ export function createOAuthRouter(
     }
     rateLimiter.sweep();
     registerRateLimiter.sweep();
+    revokeRateLimiter.sweep();
   };
 
   const cleanupTimer = setInterval(sweepEphemeralState, CLEANUP_INTERVAL_MS);
@@ -345,10 +352,12 @@ export function createOAuthRouter(
     issuer: publicOrigin,
     authorization_endpoint: `${publicOrigin}/authorize`,
     token_endpoint: `${publicOrigin}/oauth/token`,
+    revocation_endpoint: `${publicOrigin}/oauth/revoke`,
     registration_endpoint: `${publicOrigin}/oauth/register`,
     response_types_supported: ["code"],
     grant_types_supported: ["authorization_code", "refresh_token"],
     token_endpoint_auth_methods_supported: ["none"],
+    revocation_endpoint_auth_methods_supported: ["none"],
     code_challenge_methods_supported: ["S256"],
   };
 
@@ -700,8 +709,8 @@ export function createOAuthRouter(
         .status(400)
         .send(
           renderErrorPage(
-            "Session Expired",
-            "Authorization request expired or is invalid. Start the sign-in flow again.",
+            "Approval Expired",
+            "This approval expired. Return to Claude and reconnect.",
           ),
         );
       return;
@@ -998,6 +1007,72 @@ export function createOAuthRouter(
     },
   );
 
+  router.post(
+    "/oauth/revoke",
+    parseUrlEncoded,
+    parseJson,
+    async (req, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("Pragma", "no-cache");
+
+      const sourceKey = clientIpKey(req);
+      const rateStatus = revokeRateLimiter.check(sourceKey);
+      if (!rateStatus.allowed) {
+        res.setHeader("Retry-After", String(rateStatus.retryAfterSeconds));
+        res.status(429).json({
+          error: "too_many_requests",
+          error_description: "Too many revocation requests. Wait before trying again.",
+        });
+        return;
+      }
+      revokeRateLimiter.recordFailure(sourceKey);
+
+      const body = req.body as Record<string, unknown> | undefined;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        res.status(400).json({
+          error: "invalid_request",
+          error_description: "Malformed revocation request body.",
+        });
+        return;
+      }
+
+      const tokenParam = readSingleParam(body, "token");
+      const clientIdParam = readSingleParam(body, "client_id");
+      const hintParam = readSingleParam(body, "token_type_hint");
+
+      if (
+        !tokenParam.ok ||
+        !tokenParam.value ||
+        !clientIdParam.ok ||
+        !clientIdParam.value ||
+        !hintParam.ok
+      ) {
+        res.status(400).json({
+          error: "invalid_request",
+          error_description: "token and client_id are required.",
+        });
+        return;
+      }
+
+      const client = await store.getClient(clientIdParam.value);
+      if (!client) {
+        res.status(400).json({
+          error: "invalid_client",
+          error_description: "Unknown client.",
+        });
+        return;
+      }
+
+      await store.revokeToken({
+        token: tokenParam.value,
+        clientId: client.clientId,
+        tokenTypeHint: hintParam.value,
+      });
+
+      res.status(200).end();
+    },
+  );
+
   router.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
     if (
       err instanceof SyntaxError &&
@@ -1005,7 +1080,7 @@ export function createOAuthRouter(
       (err as { status?: number }).status === 400
     ) {
       res.setHeader("Cache-Control", "no-store");
-      if (req.path === "/oauth/token") {
+      if (req.path === "/oauth/token" || req.path === "/oauth/revoke") {
         res.setHeader("Pragma", "no-cache");
       }
       res.status(400).json({

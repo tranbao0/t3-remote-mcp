@@ -17,7 +17,7 @@ interface ActiveExchange {
   cleaned: boolean;
 }
 
-export function createMcpServer(
+function createMcpServer(
   backend: T3BackendClient,
   info: { name?: string; version?: string } = {},
 ): McpServer {
