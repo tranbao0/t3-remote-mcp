@@ -143,7 +143,6 @@ export async function writeSecureJsonFile(
     await writeFile(tempPath, payload, { encoding: "utf8", mode: 0o600 });
     await chmod(tempPath, 0o600);
     await rename(tempPath, filePath);
-    await chmod(filePath, 0o600);
   } catch (error) {
     await unlink(tempPath).catch(() => undefined);
     throw error;
@@ -469,5 +468,11 @@ export async function loadConfig(options?: {
     );
   }
 
-  return validated.data;
+  if (rawOwnerSecret === undefined) {
+    return validated.data;
+  }
+  return {
+    ...validated.data,
+    matchesOwnerSecretHash: (hash) => verifyOwnerSecret(rawOwnerSecret, hash),
+  };
 }

@@ -66,6 +66,8 @@ export type RefreshRotationResult =
     };
 
 export interface OAuthStoreOptions {
+  ownerSecretHash: string;
+  matchesOwnerSecretHash?: (hash: string) => boolean;
   now?: () => number;
 }
 
@@ -104,6 +106,7 @@ const refreshTokenRecordSchema = z.object({
 
 const persistedStoreSchema = z.object({
   version: z.literal(1),
+  ownerSecretHash: z.string().optional(),
   clients: z.record(z.string(), clientRecordSchema),
   accessTokens: z.record(z.string(), accessTokenRecordSchema),
   refreshTokens: z.record(z.string(), refreshTokenRecordSchema),
@@ -150,18 +153,26 @@ function trimTokenMap<T extends { issuedAtMs: number; revoked: boolean }>(
   }
 }
 
+export function oauthStoreFilePath(configDir: string): string {
+  return path.join(configDir, "oauth-store.json");
+}
+
 export class OAuthStore {
   readonly filePath: string;
   private readonly now: () => number;
+  private ownerSecretHash: string;
+  private readonly matchesOwnerSecretHash?: (hash: string) => boolean;
   private readonly clients = new Map<string, OAuthClientRecord>();
   private readonly accessTokens = new Map<string, AccessTokenRecord>();
   private readonly refreshTokens = new Map<string, RefreshTokenRecord>();
   private loadPromise: Promise<void> | null = null;
   private writeQueue: Promise<void> = Promise.resolve();
 
-  constructor(configDir: string, options?: OAuthStoreOptions) {
-    this.filePath = path.join(configDir, "oauth-store.json");
-    this.now = options?.now ?? (() => Date.now());
+  constructor(configDir: string, options: OAuthStoreOptions) {
+    this.filePath = oauthStoreFilePath(configDir);
+    this.now = options.now ?? (() => Date.now());
+    this.ownerSecretHash = options.ownerSecretHash.toLowerCase();
+    this.matchesOwnerSecretHash = options.matchesOwnerSecretHash;
   }
 
   async load(): Promise<void> {
@@ -197,6 +208,19 @@ export class OAuthStore {
         `Invalid OAuth store at ${this.filePath}: ${result.error.issues.map((issue) => `${issue.path.join(".") || "store"}: ${issue.message}`).join("; ")}`,
       );
     }
+
+    const storedHash = result.data.ownerSecretHash?.toLowerCase();
+    if (storedHash === undefined) {
+      return;
+    }
+    // A plaintext override can verify the snapshot with its original scrypt salt.
+    if (
+      storedHash !== this.ownerSecretHash &&
+      !this.matchesOwnerSecretHash?.(storedHash)
+    ) {
+      return;
+    }
+    this.ownerSecretHash = storedHash;
 
     this.clients.clear();
     for (const [id, record] of Object.entries(result.data.clients)) {
@@ -288,6 +312,7 @@ export class OAuthStore {
     this.enforceClientBound();
     return {
       version: 1,
+      ownerSecretHash: this.ownerSecretHash,
       clients: Object.fromEntries(this.clients.entries()),
       accessTokens: Object.fromEntries(this.accessTokens.entries()),
       refreshTokens: Object.fromEntries(this.refreshTokens.entries()),

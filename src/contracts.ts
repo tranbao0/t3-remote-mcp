@@ -25,6 +25,7 @@ export interface AppConfig {
   t3AdminToken?: string;
   t3McpToken?: string;
   ownerSecretHash: string;
+  matchesOwnerSecretHash?: (hash: string) => boolean;
   accessTokenTtlSeconds: number;
   refreshTokenTtlSeconds: number;
   authRateLimitMaxAttempts: number;

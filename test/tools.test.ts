@@ -46,6 +46,13 @@ afterEach(async () => {
 interface BridgeTestHarness {
   mock: MockT3ServerHandle;
   bridgeUrl: string;
+  rpcRaw(
+    method: string,
+    params?: Record<string, unknown>,
+  ): Promise<{
+    result?: Record<string, unknown>;
+    error?: { code: number; message: string };
+  }>;
   rpc<T = Record<string, unknown>>(
     method: string,
     params?: Record<string, unknown>,
@@ -95,10 +102,13 @@ async function startBridgeHarness(): Promise<BridgeTestHarness> {
   const bridgeUrl = `http://127.0.0.1:${address.port}/mcp`;
 
   let nextId = 1;
-  async function rpc<T = Record<string, unknown>>(
+  async function rpcRaw(
     method: string,
     params?: Record<string, unknown>,
-  ): Promise<T> {
+  ): Promise<{
+    result?: Record<string, unknown>;
+    error?: { code: number; message: string };
+  }> {
     const id = nextId++;
     const res = await fetch(bridgeUrl, {
       method: "POST",
@@ -115,10 +125,17 @@ async function startBridgeHarness(): Promise<BridgeTestHarness> {
       }),
     });
     expect(res.status).toBe(200);
-    const payload = (await res.json()) as {
-      result?: T;
+    return (await res.json()) as {
+      result?: Record<string, unknown>;
       error?: { code: number; message: string };
     };
+  }
+
+  async function rpc<T = Record<string, unknown>>(
+    method: string,
+    params?: Record<string, unknown>,
+  ): Promise<T> {
+    const payload = await rpcRaw(method, params);
     if (payload.error) {
       throw new Error(`RPC error ${payload.error.code}: ${payload.error.message}`);
     }
@@ -140,7 +157,7 @@ async function startBridgeHarness(): Promise<BridgeTestHarness> {
     return { text, isError: Boolean(result.isError) };
   }
 
-  return { mock, bridgeUrl, rpc, callTool };
+  return { mock, bridgeUrl, rpcRaw, rpc, callTool };
 }
 
 describe("voice output formatter", () => {
@@ -201,6 +218,9 @@ describe("MCP tools and stateless bridge", () => {
     const list = await harness.rpc<{
       tools: Array<{
         name: string;
+        inputSchema?: {
+          properties?: Record<string, { enum?: string[]; type?: string }>;
+        };
         annotations?: {
           readOnlyHint?: boolean;
           destructiveHint?: boolean;
@@ -251,6 +271,15 @@ describe("MCP tools and stateless bridge", () => {
       idempotentHint: false,
       openWorldHint: false,
     });
+
+    expect(byName.get("t3_send_message")?.inputSchema?.properties?.mode?.enum).toEqual([
+      "auto",
+      "queue",
+      "steer",
+    ]);
+    expect(
+      byName.get("t3_interrupt_thread")?.inputSchema?.properties?.message,
+    ).toBeDefined();
   });
 
   it("handles t3_brief, t3_list_projects, t3_list_threads, and t3_read_thread", async () => {
@@ -341,9 +370,9 @@ describe("MCP tools and stateless bridge", () => {
     expect(detailWithCi.text).not.toContain("at lintFile");
   });
 
-  it("handles t3_send_message across all four delivery modes", async () => {
+  it("handles t3_send_message for auto, queue, and steer and rejects restart", async () => {
     const harness = await startBridgeHarness();
-    const modes: T3SendMode[] = ["auto", "queue", "steer", "restart"];
+    const modes: Array<Exclude<T3SendMode, "restart">> = ["auto", "queue", "steer"];
 
     for (const mode of modes) {
       const res = await harness.callTool("t3_send_message", {
@@ -360,6 +389,21 @@ describe("MCP tools and stateless bridge", () => {
         mode,
       });
     }
+
+    const callsBeforeRestart = harness.mock.calls.length;
+    const restartAttempt = await harness.rpcRaw("tools/call", {
+      name: "t3_send_message",
+      arguments: {
+        threadId: "thread-3",
+        message: "Stop and restart with new instructions",
+        mode: "restart",
+      },
+    });
+    const rejected =
+      restartAttempt.error !== undefined ||
+      Boolean(restartAttempt.result?.isError);
+    expect(rejected).toBe(true);
+    expect(harness.mock.calls).toHaveLength(callsBeforeRestart);
   });
 
   it("handles t3_answer_question, t3_launch_thread, and t3_interrupt_thread", async () => {
@@ -426,6 +470,21 @@ describe("MCP tools and stateless bridge", () => {
         threadId: "thread-3",
         reason: "Switching priority",
         stop: true,
+      },
+    });
+
+    const restart = await harness.callTool("t3_interrupt_thread", {
+      threadId: "thread-3",
+      message: "Stop current work and run the unit tests instead.",
+    });
+    expect(restart.isError).toBe(false);
+    expect(restart.text.toLowerCase()).toContain("restart");
+    expect(harness.mock.calls.at(-1)).toMatchObject({
+      name: "t3_thread_send",
+      arguments: {
+        threadId: "thread-3",
+        message: "Stop current work and run the unit tests instead.",
+        mode: "restart",
       },
     });
   });

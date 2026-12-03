@@ -86,12 +86,12 @@ Every tool returns short plain-text replies formatted for voice playback.
 | `t3_list_threads` | Read-only | List threads across all projects or filter by project, status, or title. |
 | `t3_read_thread` | Read-only | Read recent updates and pending questions in a thread. |
 | `t3_pull_requests` | Read-only | List pull requests linked to a thread, read pull request details, or inspect failing CI logs. |
-| `t3_send_message` | Write | Send a message to a thread in auto, queue, steer, or restart mode. |
+| `t3_send_message` | Write | Send a message to a thread in auto, queue, or steer mode. |
 | `t3_answer_question` | Write | Answer a pending question in a thread. |
 | `t3_launch_thread` | Write | Start a new thread in a project or scratch workspace with optional branch, worktree, or model settings. |
 | `t3_organize_thread` | Write | Pin, settle, snooze, archive, mark unread, or flag a thread for reply. |
 | `t3_pr_action` | Write | Rerun CI checks, watch or unwatch a pull request, or post a pull request comment. |
-| `t3_interrupt_thread` | Destructive | Stop an active run in a thread. |
+| `t3_interrupt_thread` | Destructive | Stop an active run in a thread, or interrupt and restart the thread with a new message. |
 
 ## Manual Setup Reference
 
@@ -160,3 +160,15 @@ Start the bridge with `node dist/bin.js start` and verify your configuration wit
   Reusing a rotated refresh token revokes the full token family.
 - **Passphrase gate and rate limiting**: The bridge stores the approval passphrase as a salted `scrypt` hash, verifies it in constant time, protects the approval form with a CSRF token, and rate-limits repeated failed attempts.
 - **Restricted local storage**: The bridge stores config files, OAuth state, and cached T3 credentials inside a `0700` directory with `0600` file permissions, and saves only SHA-256 hashes of access and refresh tokens.
+
+### End access
+
+Run `node dist/bin.js setup`.
+Choose a new approval passphrase when setup asks.
+Stop the bridge if it is running.
+Start the bridge with `node dist/bin.js start`.
+Connector access ends when the bridge restarts with the new passphrase.
+Connect Claude again with the new passphrase.
+
+If you replace the T3 token during setup, run `t3 auth session list --json`.
+Then revoke each old session with `t3 auth session revoke <session-id>`.

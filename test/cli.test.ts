@@ -1,8 +1,10 @@
-import { chmod, mkdtemp, mkdir, rm, stat, writeFile } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { access, chmod, mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  canonicalResourceUrl,
   configFilePath,
   hashOwnerSecret,
   readStoredConfig,
@@ -27,8 +29,16 @@ import {
   enableTailscaleFunnel,
   inspectTailscale,
 } from "../src/cli/tailscale.js";
+import { startServer } from "../src/start.js";
+import { credentialFilePath } from "../src/t3/credentials.js";
+import { startMockT3Server } from "./fixtures/mockT3Server.js";
 
 const tempDirs: string[] = [];
+const activeClosers: Array<() => Promise<void>> = [];
+
+function trackClose(closeFn: () => Promise<void>): void {
+  activeClosers.push(closeFn);
+}
 
 async function makeTempDir(prefix: string): Promise<string> {
   const dir = await mkdtemp(path.join(os.tmpdir(), prefix));
@@ -209,6 +219,12 @@ function createHealthyT3Fetch(): typeof fetch {
 }
 
 afterEach(async () => {
+  while (activeClosers.length > 0) {
+    const closeFn = activeClosers.pop();
+    if (closeFn) {
+      await closeFn();
+    }
+  }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) {
@@ -216,6 +232,110 @@ afterEach(async () => {
     }
   }
 });
+
+async function completeOAuthGrant(options: {
+  baseUrl: string;
+  publicOrigin: string;
+  passphrase: string;
+}): Promise<{ clientId: string; accessToken: string; refreshToken: string }> {
+  const redirectUri = "https://claude.ai/api/mcp/auth_callback";
+  const resource = canonicalResourceUrl(options.publicOrigin);
+
+  const registerRes = await fetch(`${options.baseUrl}/oauth/register`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      client_name: "Example Connector",
+      redirect_uris: [redirectUri],
+      token_endpoint_auth_method: "none",
+      grant_types: ["authorization_code", "refresh_token"],
+      response_types: ["code"],
+    }),
+  });
+  expect(registerRes.status).toBe(201);
+  const { client_id: clientId } = (await registerRes.json()) as {
+    client_id: string;
+  };
+
+  const verifier = randomBytes(32).toString("base64url");
+  const challenge = createHash("sha256")
+    .update(verifier, "ascii")
+    .digest("base64url");
+
+  const authorizeParams = new URLSearchParams({
+    response_type: "code",
+    client_id: clientId,
+    redirect_uri: redirectUri,
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+    state: "cli-test-state",
+    resource,
+  });
+  const authPageRes = await fetch(
+    `${options.baseUrl}/authorize?${authorizeParams.toString()}`,
+  );
+  expect(authPageRes.status).toBe(200);
+  const html = await authPageRes.text();
+  const match = html.match(/name="approval_id"\s+value="([^"]+)"/);
+  expect(match?.[1]).toBeTruthy();
+
+  const approveRes = await fetch(`${options.baseUrl}/authorize`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      approval_id: match![1],
+      owner_secret: options.passphrase,
+      action: "approve",
+    }).toString(),
+    redirect: "manual",
+  });
+  expect(approveRes.status).toBe(302);
+  const code = new URL(approveRes.headers.get("location")!).searchParams.get(
+    "code",
+  );
+  expect(code).toBeTruthy();
+
+  const tokenRes = await fetch(`${options.baseUrl}/oauth/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "authorization_code",
+      code: code!,
+      redirect_uri: redirectUri,
+      client_id: clientId,
+      code_verifier: verifier,
+      resource,
+    }).toString(),
+  });
+  expect(tokenRes.status).toBe(200);
+  const payload = (await tokenRes.json()) as {
+    access_token: string;
+    refresh_token: string;
+  };
+
+  return {
+    clientId,
+    accessToken: payload.access_token,
+    refreshToken: payload.refresh_token,
+  };
+}
+
+function postMcpToolsList(baseUrl: string, accessToken: string): Promise<Response> {
+  return fetch(`${baseUrl}/mcp`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      "MCP-Protocol-Version": "2025-06-18",
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/list",
+    }),
+  });
+}
 
 describe("default command runner", () => {
   it("runs commands, closes stdin immediately, and returns non-zero or -1 without throwing", async () => {
@@ -711,6 +831,355 @@ describe("setup command", () => {
     expect(output).toContain("http://127.0.0.1:3774");
     expect(output).toContain("https://demo-box.tail-example.ts.net:8443/mcp");
     expect(output).not.toContain("mock-admin-token-443");
+  });
+
+  it.each([
+    { method: "generated", generate: true, passphrase: "generated-passphrase-1234" },
+    { method: "typed", generate: false, passphrase: "typed-passphrase-1234" },
+  ])("ends connector access after restart with a $method passphrase", async ({
+    generate,
+    passphrase,
+  }) => {
+    const mockT3 = await startMockT3Server();
+    trackClose(() => mockT3.close());
+
+    const configDir = await makeTempDir("t3-remote-mcp-rotate-secret-");
+    const t3Home = await makeTempDir("t3-remote-mcp-t3home-");
+    await writeT3Runtime(t3Home, mockT3.url);
+
+    const publicOrigin = "https://demo-box.tail-example.ts.net";
+    const resource = canonicalResourceUrl(publicOrigin);
+    const initialPassphrase = "initial-passphrase-1234";
+    await saveStoredConfig(configDir, {
+      publicOrigin,
+      listenHost: "127.0.0.1",
+      listenPort: 4123,
+      t3McpUrl: mockT3.mcpUrl,
+      t3McpToken: mockT3.directMcpToken,
+      ownerSecretHash: hashOwnerSecret(initialPassphrase),
+    });
+
+    const bridgeOptions = { configDir, env: { T3_REMOTE_LISTEN_PORT: "0" } };
+    const bridgeBefore = await startServer(bridgeOptions);
+    trackClose(() => bridgeBefore.close());
+
+    const firstGrant = await completeOAuthGrant({
+      baseUrl: bridgeBefore.url,
+      publicOrigin,
+      passphrase: initialPassphrase,
+    });
+    expect((await postMcpToolsList(bridgeBefore.url, firstGrant.accessToken)).status)
+      .toBe(200);
+
+    const runner: CommandRunner = async (command, args) => {
+      if (command === "tailscale" && args[0] === "status") {
+        return {
+          exitCode: 0,
+          stdout: makeTailscaleStatusJson({
+            certDomains: ["demo-box.tail-example.ts.net"],
+          }),
+          stderr: "",
+        };
+      }
+      if (command === "tailscale" && args[0] === "funnel" && args[1] === "status") {
+        return {
+          exitCode: 0,
+          stdout: makeTailscaleFunnelStatusJson({
+            port: 443,
+            proxy: "http://127.0.0.1:4123",
+            allowFunnel: true,
+          }),
+          stderr: "",
+        };
+      }
+      throw new Error(`Unexpected command: ${command} ${args.join(" ")}`);
+    };
+
+    const prompt = createMockPromptIO([
+      true, // keep existing T3 token
+      "", // keep port 4123
+      false, // replace approval passphrase
+      generate,
+      ...(generate ? [] : [passphrase]),
+    ]);
+    expect(await runSetup({
+      configDir,
+      env: { T3CODE_HOME: t3Home },
+      runner,
+      io: prompt.io,
+      fetchFn: createHealthyT3Fetch(),
+      generateSecret: () => passphrase,
+    })).toBe(0);
+
+    function refresh(baseUrl: string, refreshToken: string): Promise<Response> {
+      return fetch(`${baseUrl}/oauth/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: refreshToken,
+          client_id: firstGrant.clientId,
+          resource,
+        }),
+      });
+    }
+
+    const refreshBefore = await refresh(bridgeBefore.url, firstGrant.refreshToken);
+    expect(refreshBefore.status).toBe(200);
+    const rotated = (await refreshBefore.json()) as {
+      access_token: string;
+      refresh_token: string;
+    };
+    await bridgeBefore.close();
+
+    const bridgeAfter = await startServer(bridgeOptions);
+    trackClose(() => bridgeAfter.close());
+
+    for (const token of [firstGrant.accessToken, rotated.access_token]) {
+      expect.soft((await postMcpToolsList(bridgeAfter.url, token)).status).toBe(401);
+    }
+    for (const token of [rotated.refresh_token, firstGrant.refreshToken]) {
+      const response = await refresh(bridgeAfter.url, token);
+      expect.soft(response.status).toBe(400);
+      expect.soft(await response.json()).toMatchObject({ error: "invalid_grant" });
+    }
+
+    const params = new URLSearchParams({
+      response_type: "code",
+      client_id: firstGrant.clientId,
+      redirect_uri: "https://claude.ai/api/mcp/auth_callback",
+      code_challenge: randomBytes(32).toString("base64url"),
+      code_challenge_method: "S256",
+      resource,
+    });
+    const oldClient = await fetch(`${bridgeAfter.url}/authorize?${params}`, {
+      redirect: "manual",
+    });
+    expect.soft(oldClient.status).toBe(400);
+
+    const newGrant = await completeOAuthGrant({
+      baseUrl: bridgeAfter.url,
+      publicOrigin,
+      passphrase,
+    });
+    expect(newGrant.clientId).not.toBe(firstGrant.clientId);
+    expect((await postMcpToolsList(bridgeAfter.url, newGrant.accessToken)).status)
+      .toBe(200);
+
+    expect(prompt.lines.join("\n")).toContain(
+      "Connector access ends when the bridge restarts with the new passphrase.",
+    );
+  });
+
+  it("removes cached T3 credential and prints the revoke command when setup replaces the T3 token", async () => {
+    const configDir = await makeTempDir("t3-remote-mcp-rotate-t3-token-");
+    const t3Home = await makeTempDir("t3-remote-mcp-t3home-");
+    await writeT3Runtime(t3Home, "http://127.0.0.1:3774");
+
+    await saveStoredConfig(configDir, {
+      publicOrigin: "https://demo-box.tail-example.ts.net",
+      listenHost: "127.0.0.1",
+      listenPort: 4123,
+      t3McpUrl: "http://127.0.0.1:3774/mcp",
+      t3AdminToken: "old-t3-admin-token-secret",
+      ownerSecretHash: hashOwnerSecret("kept-passphrase-1234"),
+    });
+
+    const cachedPath = credentialFilePath(configDir);
+    const calls: Array<{ command: string; args: string[] }> = [];
+    const runner: CommandRunner = async (command, args) => {
+      calls.push({ command, args });
+      if (command === "t3") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            sessionId: "sess-new-456",
+            token: "new-t3-admin-token-secret",
+          }),
+          stderr: "",
+        };
+      }
+      if (command === "tailscale" && args[0] === "status") {
+        return {
+          exitCode: 0,
+          stdout: makeTailscaleStatusJson({
+            certDomains: ["demo-box.tail-example.ts.net"],
+          }),
+          stderr: "",
+        };
+      }
+      if (command === "tailscale" && args[0] === "funnel" && args[1] === "status") {
+        return {
+          exitCode: 0,
+          stdout: makeTailscaleFunnelStatusJson({
+            port: 443,
+            proxy: "http://127.0.0.1:4123",
+            allowFunnel: true,
+          }),
+          stderr: "",
+        };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+
+    const configBefore = await readStoredConfig(configDir);
+    await mkdir(cachedPath);
+    const failedPrompt = createMockPromptIO([
+      false, // replace existing T3 token
+      "", // keep port 4123
+      false, // replace approval passphrase
+      true, // generate an approval passphrase
+    ]);
+    await expect(runSetup({
+      configDir,
+      env: { T3CODE_HOME: t3Home },
+      runner,
+      io: failedPrompt.io,
+      fetchFn: createHealthyT3Fetch(),
+      generateSecret: () => "new-passphrase-1234",
+    })).rejects.toThrow();
+    await expect(readStoredConfig(configDir)).resolves.toEqual(configBefore);
+    await rm(cachedPath, { recursive: true });
+    await writeFile(
+      cachedPath,
+      JSON.stringify({
+        t3Origin: "http://127.0.0.1:3774",
+        accessToken: "cached-old-minted-token",
+        issuedAt: 1_750_000_000_000,
+        expiresAt: 1_752_592_000_000,
+      }),
+      { encoding: "utf8", mode: 0o600 },
+    );
+
+    const prompt = createMockPromptIO([
+      false, // replace existing T3 token
+      "", // keep port 4123
+      true, // keep existing approval passphrase
+    ]);
+    const exitCode = await runSetup({
+      configDir,
+      env: { T3CODE_HOME: t3Home },
+      runner,
+      io: prompt.io,
+      fetchFn: createHealthyT3Fetch(),
+    });
+
+    expect(exitCode).toBe(0);
+    await expect(access(cachedPath)).rejects.toThrow();
+
+    const output = prompt.lines.join("\n");
+    expect(output).toContain("t3 auth session list --json");
+    expect(output).toContain("t3 auth session revoke");
+    expect(output).not.toContain("old-t3-admin-token-secret");
+    expect(output).not.toContain("new-t3-admin-token-secret");
+    expect(
+      calls.some((call) => call.command === "t3" && call.args.includes("revoke")),
+    ).toBe(false);
+  });
+
+  it.each([true, false])("keeps grants with the same passphrase (keep existing: %s)", async (keep) => {
+    const mockT3 = await startMockT3Server();
+    trackClose(() => mockT3.close());
+
+    const configDir = await makeTempDir("t3-remote-mcp-keep-grants-");
+    const t3Home = await makeTempDir("t3-remote-mcp-t3home-");
+    await writeT3Runtime(t3Home, mockT3.url);
+
+    const publicOrigin = "https://demo-box.tail-example.ts.net";
+    const resource = canonicalResourceUrl(publicOrigin);
+    await saveStoredConfig(configDir, {
+      publicOrigin,
+      listenHost: "127.0.0.1",
+      listenPort: 4123,
+      t3McpUrl: mockT3.mcpUrl,
+      t3McpToken: mockT3.directMcpToken,
+      ownerSecretHash: hashOwnerSecret("steady-passphrase-1234"),
+    });
+
+    const cachedPath = credentialFilePath(configDir);
+    const cachedBody = JSON.stringify({
+      t3Origin: mockT3.url,
+      accessToken: "cached-steady-token",
+      issuedAt: 1_750_000_000_000,
+      expiresAt: 1_752_592_000_000,
+    });
+    await writeFile(cachedPath, cachedBody, { encoding: "utf8", mode: 0o600 });
+
+    const bridgeBefore = await startServer({
+      configDir,
+      env: { T3_REMOTE_LISTEN_PORT: "0" },
+    });
+    trackClose(() => bridgeBefore.close());
+
+    const grant = await completeOAuthGrant({
+      baseUrl: bridgeBefore.url,
+      publicOrigin,
+      passphrase: "steady-passphrase-1234",
+    });
+    await bridgeBefore.close();
+
+    const runner: CommandRunner = async (command, args) => {
+      if (command === "tailscale" && args[0] === "status") {
+        return {
+          exitCode: 0,
+          stdout: makeTailscaleStatusJson({
+            certDomains: ["demo-box.tail-example.ts.net"],
+          }),
+          stderr: "",
+        };
+      }
+      if (command === "tailscale" && args[0] === "funnel" && args[1] === "status") {
+        return {
+          exitCode: 0,
+          stdout: makeTailscaleFunnelStatusJson({
+            port: 443,
+            proxy: "http://127.0.0.1:4123",
+            allowFunnel: true,
+          }),
+          stderr: "",
+        };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+
+    const prompt = createMockPromptIO([
+      true, // keep existing T3 token
+      "", // keep port 4123
+      keep,
+      ...(keep ? [] : [false, "steady-passphrase-1234"]),
+    ]);
+    const exitCode = await runSetup({
+      configDir,
+      env: { T3CODE_HOME: t3Home },
+      runner,
+      io: prompt.io,
+      fetchFn: createHealthyT3Fetch(),
+    });
+    expect(exitCode).toBe(0);
+
+    await expect(readFile(cachedPath, "utf8")).resolves.toBe(cachedBody);
+
+    const bridgeAfter = await startServer({
+      configDir,
+      env: { T3_REMOTE_LISTEN_PORT: "0" },
+    });
+    trackClose(() => bridgeAfter.close());
+
+    expect(
+      (await postMcpToolsList(bridgeAfter.url, grant.accessToken)).status,
+    ).toBe(200);
+    const refreshRes = await fetch(`${bridgeAfter.url}/oauth/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: grant.refreshToken,
+        client_id: grant.clientId,
+        resource,
+      }).toString(),
+    });
+    expect(refreshRes.status).toBe(200);
+    await bridgeAfter.close();
   });
 });
 

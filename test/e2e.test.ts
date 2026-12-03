@@ -332,6 +332,90 @@ describe("trust proxy loopback isolation", () => {
   });
 });
 
+describe("connector access across restarts", () => {
+  it.each(["config file", "environment hash", "environment passphrase"])(
+    "keeps grants with the same %s and rejects them after it changes",
+    async (source) => {
+      const mockT3 = await startMockT3Server();
+      trackClose(() => mockT3.close());
+
+      const configDir = await makeTempDir("t3-remote-mcp-grant-restart-");
+      const config = {
+        publicOrigin: PUBLIC_ORIGIN,
+        listenPort: 0,
+        t3McpUrl: mockT3.mcpUrl,
+        t3McpToken: mockT3.directMcpToken,
+        ownerSecretHash: hashOwnerSecret(OWNER_PASSPHRASE),
+      };
+      await saveStoredConfig(configDir, config);
+      const env: NodeJS.ProcessEnv = {};
+      if (source === "environment hash") {
+        env.T3_REMOTE_OWNER_SECRET_HASH = hashOwnerSecret(OWNER_PASSPHRASE);
+      } else if (source === "environment passphrase") {
+        env.T3_REMOTE_OWNER_SECRET = OWNER_PASSPHRASE;
+      }
+
+      async function startBridge() {
+        const bridge = await startServer({ configDir, env });
+        trackClose(() => bridge.close());
+        return bridge;
+      }
+
+      const initialBridge = await startBridge();
+      const grant = await completeOAuthHandshake({
+        baseUrl: initialBridge.url,
+        passphrase: OWNER_PASSPHRASE,
+      });
+      await initialBridge.close();
+
+      const samePassphrase = await startBridge();
+      expect((await postMcpRpc(samePassphrase.url, "tools/list", {
+        token: grant.accessToken,
+      })).status).toBe(200);
+
+      function refresh(baseUrl: string, refreshToken: string): Promise<Response> {
+        return fetch(`${baseUrl}/oauth/token`, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            grant_type: "refresh_token",
+            refresh_token: refreshToken,
+            client_id: grant.clientId,
+            resource: RESOURCE_URL,
+          }),
+        });
+      }
+
+      const response = await refresh(samePassphrase.url, grant.refreshToken);
+      expect(response.status).toBe(200);
+      const rotated = (await response.json()) as {
+        refresh_token: string;
+      };
+      await samePassphrase.close();
+
+      const newPassphrase = "cedar-valley-flint-24";
+      if (source === "environment hash") {
+        env.T3_REMOTE_OWNER_SECRET_HASH = hashOwnerSecret(newPassphrase);
+      } else if (source === "environment passphrase") {
+        env.T3_REMOTE_OWNER_SECRET = newPassphrase;
+      } else {
+        await saveStoredConfig(configDir, {
+          ...config,
+          ownerSecretHash: hashOwnerSecret(newPassphrase),
+        });
+      }
+
+      const newBridge = await startBridge();
+      expect.soft((await postMcpRpc(newBridge.url, "tools/list", {
+        token: grant.accessToken,
+      })).status).toBe(401);
+      const rejected = await refresh(newBridge.url, rotated.refresh_token);
+      expect.soft(rejected.status).toBe(400);
+      expect.soft(await rejected.json()).toMatchObject({ error: "invalid_grant" });
+    },
+  );
+});
+
 describe("end-to-end bridge server", () => {
   it("completes discovery, OAuth 2.1, all 11 MCP tools, refresh rotation, and replay revocation", async () => {
     const mockT3 = await startMockT3Server();
@@ -580,6 +664,27 @@ describe("end-to-end bridge server", () => {
     expect(sent.isError).toBe(false);
     expect(sent.text.toLowerCase()).toContain("steer");
 
+    const rejectedRestartRes = await postMcpRpc(server.url, "tools/call", {
+      token: tokens.accessToken,
+      params: {
+        name: "t3_send_message",
+        arguments: {
+          threadId: "thread-3",
+          message: "Restart this thread.",
+          mode: "restart",
+        },
+      },
+    });
+    expect(rejectedRestartRes.status).toBe(200);
+    const rejectedRestartPayload = (await rejectedRestartRes.json()) as {
+      error?: { code: number; message: string };
+      result?: { isError?: boolean };
+    };
+    expect(
+      rejectedRestartPayload.error !== undefined ||
+        Boolean(rejectedRestartPayload.result?.isError),
+    ).toBe(true);
+
     const answered = await callMcpTool(
       server.url,
       tokens.accessToken,
@@ -641,6 +746,27 @@ describe("end-to-end bridge server", () => {
     );
     expect(interrupted.isError).toBe(false);
     expect(interrupted.text.toLowerCase()).toContain("interrupt");
+    expect(mockT3.calls.at(-1)?.name).toBe("t3_thread_interrupt");
+
+    const restarted = await callMcpTool(
+      server.url,
+      tokens.accessToken,
+      "t3_interrupt_thread",
+      {
+        threadId: "thread-3",
+        message: "Restart and check login redirects first.",
+      },
+    );
+    expect(restarted.isError).toBe(false);
+    expect(restarted.text.toLowerCase()).toContain("restart");
+    expect(mockT3.calls.at(-1)).toMatchObject({
+      name: "t3_thread_send",
+      arguments: {
+        threadId: "thread-3",
+        message: "Restart and check login redirects first.",
+        mode: "restart",
+      },
+    });
 
     // Verify local T3 admin token mint path ran once across all tool calls
     expect(mockT3.authMintCount).toBe(1);

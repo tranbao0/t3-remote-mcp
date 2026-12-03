@@ -388,11 +388,12 @@ export function registerT3Tools(
     "t3_send_message",
     {
       title: "Send Thread Message",
-      description: "Send a message to an existing T3 Code thread.",
+      description:
+        "Send a message to an existing T3 Code thread in auto, queue, or steer mode.",
       inputSchema: {
         threadId: z.string().min(1),
         message: z.string().min(1),
-        mode: z.enum(["auto", "queue", "steer", "restart"]).optional(),
+        mode: z.enum(["auto", "queue", "steer"]).optional(),
         freshContext: z.boolean().optional(),
         clientRequestId: z.string().min(1).optional(),
       },
@@ -544,22 +545,41 @@ export function registerT3Tools(
   server.registerTool(
     "t3_interrupt_thread",
     {
-      title: "Interrupt T3 Thread",
-      description: "Interrupt or stop an active run on a T3 Code thread.",
+      title: "Interrupt or Restart T3 Thread",
+      description:
+        "Interrupt an active run on a T3 Code thread, or pass a message to interrupt and restart the thread.",
       inputSchema: {
         threadId: z.string().min(1),
+        message: z.string().min(1).optional(),
         runId: z.string().min(1).optional(),
         reason: z.string().max(2000).optional(),
         stop: z.boolean().optional(),
         clientRequestId: z.string().min(1).optional(),
       },
       annotations: {
-        title: "Interrupt T3 Thread",
+        title: "Interrupt or Restart T3 Thread",
         ...DESTRUCTIVE_ANNOTATIONS,
       },
     },
-    async ({ threadId, runId, reason, stop, clientRequestId }) =>
+    async ({ threadId, message, runId, reason, stop, clientRequestId }) =>
       runTool(async () => {
+        if (message !== undefined) {
+          if (message.trim().length === 0) {
+            return errorResult("Restart message must not be empty.");
+          }
+          if (stop) {
+            return errorResult(
+              "Provide either a message to restart or stop to halt the thread, not both.",
+            );
+          }
+          const result = await backend.sendMessage({
+            threadId,
+            message,
+            mode: "restart",
+            clientRequestId,
+          });
+          return textResult(formatSendMessage(result));
+        }
         const result = await backend.interruptThread({
           threadId,
           runId,

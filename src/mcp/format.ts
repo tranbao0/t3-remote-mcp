@@ -463,6 +463,9 @@ export function formatPullRequestDetail(
 }
 
 export function formatSendMessage(result: T3SendMessageResult): string {
+  if (result.delivery === "restarted") {
+    return `Interrupted and restarted thread (${result.status}).`;
+  }
   return `Message ${result.delivery} on thread (${result.status}).`;
 }
 

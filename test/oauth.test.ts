@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -25,6 +25,7 @@ import {
 const TEST_ORIGIN = "https://bridge.example.test";
 const TEST_RESOURCE = canonicalResourceUrl(TEST_ORIGIN);
 const TEST_OWNER_SECRET = "correct-horse-battery-staple";
+const TEST_OWNER_SECRET_HASH = hashOwnerSecret(TEST_OWNER_SECRET);
 const CLAUDE_CALLBACK = "https://claude.ai/api/mcp/auth_callback";
 
 interface TestHarness {
@@ -81,7 +82,7 @@ async function createTestHarness(options?: {
     listenPort: 0,
     t3McpUrl: "http://127.0.0.1:3774/mcp",
     t3McpToken: "sample-t3-token",
-    ownerSecretHash: hashOwnerSecret(TEST_OWNER_SECRET),
+    ownerSecretHash: TEST_OWNER_SECRET_HASH,
     accessTokenTtlSeconds:
       options?.accessTokenTtlSeconds ?? DEFAULT_ACCESS_TOKEN_TTL_SECONDS,
     refreshTokenTtlSeconds:
@@ -1013,6 +1014,22 @@ describe("Access token verification and SDK requireBearerAuth compatibility", ()
 });
 
 describe("Persistence, file modes, rate limiter bounds, and clean teardown", () => {
+  it("rejects grants saved without a passphrase binding", async () => {
+    const first = await createTestHarness();
+    const { tokens } = await completeAuthorizationCodeFlow(first);
+    await first.close();
+
+    const storePath = path.join(first.configDir, "oauth-store.json");
+    const snapshot = JSON.parse(await readFile(storePath, "utf8")) as Record<string, unknown>;
+    delete snapshot.ownerSecretHash;
+    await writeFile(storePath, JSON.stringify(snapshot));
+
+    const restarted = await createTestHarness({ configDir: first.configDir });
+    await expect(
+      restarted.oauth.verifier.verifyAccessToken(tokens.access_token),
+    ).rejects.toBeInstanceOf(InvalidTokenError);
+  });
+
   it("persists hashed tokens atomically with 0700 dir and 0600 file and reloads cleanly across restarts", async () => {
     const baseDir = await makeTempDir("t3-remote-mcp-persist-");
     const configDir = path.join(baseDir, "store-dir");
@@ -1036,6 +1053,7 @@ describe("Persistence, file modes, rate limiter bounds, and clean teardown", () 
 
     // A fresh OAuthStore instance recognizes registered clients and active tokens.
     const reloadedStore = new OAuthStore(configDir, {
+      ownerSecretHash: TEST_OWNER_SECRET_HASH,
       now: () => 1_750_000_000_000,
     });
     const loadedClient = await reloadedStore.getClient(clientId);

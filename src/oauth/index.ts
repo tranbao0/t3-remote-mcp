@@ -39,7 +39,11 @@ export function createOAuthServer(
 ): OAuthServerModule {
   const now = options?.now ?? (() => Date.now());
   const publicOrigin = normalizePublicOrigin(config.publicOrigin);
-  const store = new OAuthStore(config.configDir, { now });
+  const store = new OAuthStore(config.configDir, {
+    now,
+    ownerSecretHash: config.ownerSecretHash,
+    matchesOwnerSecretHash: config.matchesOwnerSecretHash,
+  });
   const rateLimiter = new AuthRateLimiter({
     maxAttempts: config.authRateLimitMaxAttempts,
     windowMs: config.authRateLimitWindowMs,

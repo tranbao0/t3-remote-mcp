@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { rm } from "node:fs/promises";
 import {
   DEFAULT_LISTEN_HOST,
   DEFAULT_LISTEN_PORT,
@@ -10,8 +11,10 @@ import {
   readStoredConfig,
   resolveConfigDir,
   saveStoredConfig,
+  verifyOwnerSecret,
 } from "../config.js";
 import type { CommandRunner, StoredConfig } from "../contracts.js";
+import { credentialFilePath } from "../t3/credentials.js";
 import {
   createDefaultCommandRunner,
   createReadlinePromptIO,
@@ -190,10 +193,13 @@ export async function runSetup(deps?: SetupDependencies): Promise<number> {
       return 1;
     }
 
+    const hadExistingT3Token = Boolean(
+      existing?.t3AdminToken || existing?.t3McpToken,
+    );
     let t3AdminToken = existing?.t3AdminToken;
     let t3McpToken = existing?.t3McpToken;
 
-    let shouldIssueToken = !t3AdminToken && !t3McpToken;
+    let shouldIssueToken = !hadExistingT3Token;
     if (!shouldIssueToken) {
       const keepExisting = await io.confirm("Keep the existing T3 token?", true);
       shouldIssueToken = !keepExisting;
@@ -383,11 +389,12 @@ export async function runSetup(deps?: SetupDependencies): Promise<number> {
       }
     }
 
+    const hadExistingSecret = Boolean(existing?.ownerSecretHash);
     let ownerSecretHash = existing?.ownerSecretHash;
     let generatedSecret: string | null = null;
 
-    let shouldRotateSecret = !ownerSecretHash;
-    if (ownerSecretHash) {
+    let shouldRotateSecret = !hadExistingSecret;
+    if (hadExistingSecret) {
       const keepSecret = await io.confirm(
         "Keep the existing approval passphrase?",
         true,
@@ -414,7 +421,9 @@ export async function runSetup(deps?: SetupDependencies): Promise<number> {
           );
           return 1;
         }
-        ownerSecretHash = hashOwnerSecret(manualSecret);
+        if (!ownerSecretHash || !verifyOwnerSecret(manualSecret, ownerSecretHash)) {
+          ownerSecretHash = hashOwnerSecret(manualSecret);
+        }
       }
     }
 
@@ -434,6 +443,13 @@ export async function runSetup(deps?: SetupDependencies): Promise<number> {
         : {}),
     };
 
+    const replacedT3Token = hadExistingT3Token && shouldIssueToken;
+    const replacedPassphrase =
+      hadExistingSecret && ownerSecretHash !== existing?.ownerSecretHash;
+
+    if (shouldIssueToken) {
+      await rm(credentialFilePath(configDir), { force: true });
+    }
     const savedPath = await saveStoredConfig(configDir, nextConfig);
 
     const t3Reachable = await verifyLocalT3Reachable(
@@ -451,6 +467,30 @@ export async function runSetup(deps?: SetupDependencies): Promise<number> {
 
     if (generatedSecret !== null) {
       io.write(`Approval passphrase (shown once, save it now): ${generatedSecret}`);
+    }
+
+    if (replacedPassphrase) {
+      io.write(
+        "Connector access ends when the bridge restarts with the new passphrase.",
+      );
+      io.write(
+        "Restart the bridge if it is running.",
+      );
+      io.write(
+        "Connect Claude again with the new passphrase.",
+      );
+    }
+
+    if (replacedT3Token) {
+      io.write("Removed the cached T3 credential.");
+      io.write(
+        'Revoke old T3 sessions (the previous admin session and any minted mcp-client session): run "t3 auth session list --json" and then "t3 auth session revoke <session-id>".',
+      );
+      if (!replacedPassphrase) {
+        io.write(
+          "If the bridge is running, restart it so it uses the new T3 token.",
+        );
+      }
     }
 
     const connectorUrl = canonicalResourceUrl(nextConfig.publicOrigin);
