@@ -290,7 +290,7 @@ export async function runSetup(deps?: SetupDependencies): Promise<number> {
           );
           io.write("Claude custom remote MCP connectors require HTTPS port 443.");
           io.write("1. Replace port 443 (recommended for Claude)");
-          io.write("2. Use port 8443 (fails before OAuth in Claude custom connectors)");
+          io.write("2. Use port 8443 (Claude cannot connect to a URL with another port)");
           io.write("3. Skip Funnel and print the manual command");
           const choice = (await io.ask("Select 1, 2, or 3 [3]: ")).trim() || "3";
 
@@ -372,7 +372,7 @@ export async function runSetup(deps?: SetupDependencies): Promise<number> {
     const publicOriginPort = parseOriginPort(publicOrigin);
     if (publicOriginPort !== null && publicOriginPort !== 443) {
       io.write(
-        `Warning: port ${publicOriginPort} fails before OAuth in Claude custom connectors. Use port 443 for Claude.`,
+        `Warning: Claude cannot connect to a URL with port ${publicOriginPort}. Use port 443 for Claude.`,
       );
     }
 
@@ -486,7 +486,7 @@ export async function runSetup(deps?: SetupDependencies): Promise<number> {
     io.write("Next steps:");
     io.write("1. Start the bridge: node dist/bin.js start");
     io.write(
-      `2. In Claude, open Settings -> Connectors -> Add custom connector and enter ${connectorUrl}.`,
+      `2. In Claude, open Customize -> Connectors, select + Add -> Add custom connector, and enter ${connectorUrl}.`,
     );
     io.write("3. Enter your approval passphrase on the approval page.");
 

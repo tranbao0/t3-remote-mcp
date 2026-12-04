@@ -528,9 +528,14 @@ describe("end-to-end bridge server", () => {
     expect(initRes.status).toBe(200);
     expect(initRes.headers.get("cache-control")).toBe("no-store");
     const initPayload = (await initRes.json()) as {
-      result: { serverInfo: { name: string; version: string } };
+      result: {
+        serverInfo: { name: string; version: string };
+        instructions?: string;
+      };
     };
     expect(initPayload.result.serverInfo.name).toBe("t3-remote-mcp");
+    expect(typeof initPayload.result.instructions).toBe("string");
+    expect(initPayload.result.instructions?.trim().length ?? 0).toBeGreaterThan(0);
 
     // 6. Authenticated MCP: tools/list and annotations for all 12 tools
     const listRes = await postMcpRpc(server.url, "tools/list", {
@@ -595,10 +600,14 @@ describe("end-to-end bridge server", () => {
       "t3_list_projects",
     );
     expect(projects.isError).toBe(false);
-    expect(projects.text).toContain("Alpha App");
-    expect(projects.text).toContain("Beta API");
-    expect(projects.text).toContain("Gamma CLI");
-    expect(projects.text).not.toContain("proj-alpha");
+    const [projectsSpoken, projectsRefs = ""] = projects.text.split(
+      "\n\n[Refs - do not read aloud]\n",
+    );
+    expect(projectsSpoken).toContain("Alpha App");
+    expect(projectsSpoken).toContain("Beta API");
+    expect(projectsSpoken).toContain("Gamma CLI");
+    expect(projectsSpoken).not.toContain("proj-alpha");
+    expect(projectsRefs).toContain("proj-alpha");
 
     const threads = await callMcpTool(
       server.url,
@@ -606,8 +615,12 @@ describe("end-to-end bridge server", () => {
       "t3_list_threads",
     );
     expect(threads.isError).toBe(false);
-    expect(threads.text).toContain("Fix login redirect");
-    expect(threads.text).not.toContain("thread-1");
+    const [threadsSpoken, threadsRefs = ""] = threads.text.split(
+      "\n\n[Refs - do not read aloud]\n",
+    );
+    expect(threadsSpoken).toContain("Fix login redirect");
+    expect(threadsSpoken).not.toContain("thread-1");
+    expect(threadsRefs).toContain("thread-1");
 
     const readWaiting = await callMcpTool(
       server.url,
@@ -1376,5 +1389,230 @@ describe("end-to-end bridge server", () => {
       "Internal Server Error",
       ["/var/internal/socket", "upstream failure"],
     );
+  });
+
+  it("executes all action tools in one call from spoken names through the authenticated MCP server", async () => {
+    const mockT3 = await startMockT3Server();
+    trackClose(() => mockT3.close());
+
+    const configDir = await makeTempDir("t3-remote-mcp-e2e-names-");
+    await saveStoredConfig(configDir, {
+      publicOrigin: PUBLIC_ORIGIN,
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      t3McpUrl: mockT3.mcpUrl,
+      t3McpToken: mockT3.directMcpToken,
+      ownerSecretHash: hashOwnerSecret(OWNER_PASSPHRASE),
+    });
+
+    const server = await startServer({ configDir, env: {} });
+    trackClose(() => server.close());
+
+    const tokens = await completeOAuthHandshake({
+      baseUrl: server.url,
+      passphrase: OWNER_PASSPHRASE,
+    });
+
+    const sent = await callMcpTool(
+      server.url,
+      tokens.accessToken,
+      "t3_send_message",
+      {
+        thread: "Add dark mode",
+        message: "Run the visual checks next.",
+      },
+    );
+    expect(sent.isError).toBe(false);
+    expect(sent.text).toContain('"Add dark mode"');
+    expect(mockT3.calls.at(-1)).toMatchObject({
+      name: "t3_thread_send",
+      arguments: { threadId: "thread-3", message: "Run the visual checks next." },
+    });
+
+    const launched = await callMcpTool(
+      server.url,
+      tokens.accessToken,
+      "t3_launch_thread",
+      {
+        project: "Alpha App",
+        message: "Add billing webhook test",
+      },
+    );
+    expect(launched.isError).toBe(false);
+    expect(launched.text).toContain("Alpha App");
+    expect(launched.text).toContain("Add billing webhook test");
+    expect(mockT3.calls.at(-1)).toMatchObject({
+      name: "t3_thread_launch",
+      arguments: { projectId: "proj-alpha" },
+    });
+
+    const organized = await callMcpTool(
+      server.url,
+      tokens.accessToken,
+      "t3_organize_thread",
+      {
+        thread: "Add health check",
+        action: "settle",
+      },
+    );
+    expect(organized.isError).toBe(false);
+    expect(organized.text).toContain('"Add health check"');
+    expect(mockT3.calls.at(-1)).toMatchObject({
+      name: "t3_thread_organize",
+      arguments: { threadId: "thread-5", action: "settle" },
+    });
+
+    const interrupted = await callMcpTool(
+      server.url,
+      tokens.accessToken,
+      "t3_interrupt_thread",
+      {
+        thread: "Add dark mode",
+        reason: "Hold for review",
+      },
+    );
+    expect(interrupted.isError).toBe(false);
+    expect(interrupted.text).toContain('"Add dark mode"');
+    expect(mockT3.calls.at(-1)).toMatchObject({
+      name: "t3_thread_interrupt",
+      arguments: { threadId: "thread-3", reason: "Hold for review" },
+    });
+
+    const prAction = await callMcpTool(
+      server.url,
+      tokens.accessToken,
+      "t3_pr_action",
+      {
+        action: "rerun_ci",
+        thread: "Fix login redirect",
+        check: "lint",
+      },
+    );
+    expect(prAction.isError).toBe(false);
+    expect(prAction.text).toContain("PR #42");
+    expect(prAction.text).toContain('for "Fix login redirect"');
+    expect(mockT3.calls.at(-1)).toMatchObject({
+      name: "ci_rerun",
+      arguments: { number: 42, repository: "example/alpha-app", check: "lint" },
+    });
+
+    const merged = await callMcpTool(
+      server.url,
+      tokens.accessToken,
+      "t3_merge_pull_request",
+      {
+        thread: "Fix login redirect",
+      },
+    );
+    expect(merged.isError).toBe(false);
+    expect(merged.text).toContain('PR #42 "Fix login redirect validation"');
+    expect(merged.text).toContain('on "Fix login redirect"');
+    expect(merged.text).not.toContain("https://");
+    expect(mockT3.calls.at(-1)).toMatchObject({
+      name: "pull_request_merge",
+      arguments: {
+        number: 42,
+        repository: "example/alpha-app",
+        expectedHeadSha: "abc1234",
+        method: "squash",
+      },
+    });
+  });
+
+  it("answers a pending question in one follow-up call from default t3_brief output", async () => {
+    const mockT3 = await startMockT3Server();
+    trackClose(() => mockT3.close());
+
+    const configDir = await makeTempDir("t3-remote-mcp-e2e-brief-answer-");
+    await saveStoredConfig(configDir, {
+      publicOrigin: PUBLIC_ORIGIN,
+      listenHost: "127.0.0.1",
+      listenPort: 0,
+      t3McpUrl: mockT3.mcpUrl,
+      t3McpToken: mockT3.directMcpToken,
+      ownerSecretHash: hashOwnerSecret(OWNER_PASSPHRASE),
+    });
+
+    const server = await startServer({ configDir, env: {} });
+    trackClose(() => server.close());
+
+    const tokens = await completeOAuthHandshake({
+      baseUrl: server.url,
+      passphrase: OWNER_PASSPHRASE,
+    });
+
+    const brief = await callMcpTool(
+      server.url,
+      tokens.accessToken,
+      "t3_brief",
+      {},
+    );
+    expect(brief.isError).toBe(false);
+    const [briefSpoken, briefRefs = ""] = brief.text.split(
+      "\n\n[Refs - do not read aloud]\n",
+    );
+    expect(briefSpoken).toContain("1 thread needs attention");
+    expect(briefSpoken).toContain("Fix login redirect");
+    expect(briefSpoken).toContain("Keep cookie fallback?");
+    const needsSection = briefSpoken.split("Running:")[0] ?? "";
+    expect(needsSection).not.toContain("Schema migration");
+
+    // Sub-case 1: answer in one spoken auto-target call with option number.
+    const spokenAnswer = await callMcpTool(
+      server.url,
+      tokens.accessToken,
+      "t3_answer_question",
+      { answer: "1" },
+    );
+    expect(spokenAnswer.isError).toBe(false);
+    const [spokenConfirm, spokenRefs = ""] = spokenAnswer.text.split(
+      "\n\n[Refs - do not read aloud]\n",
+    );
+    expect(spokenConfirm).toBe(
+      'Answered "Keep cookie fallback?" with "Yes" on "Fix login redirect".',
+    );
+    expect(spokenRefs).toContain("- threadId=thread-1 requestId=req-1");
+    expect(mockT3.calls.at(-1)).toMatchObject({
+      name: "t3_pending_request",
+      arguments: {
+        action: "respond",
+        threadId: "thread-1",
+        requestId: "req-1",
+        answers: { "q-cookie": "Yes" },
+      },
+    });
+
+    // Sub-case 2: parse threadId, requestId, and questionId directly from t3_brief refs and answer in one call.
+    const questionRefMatch = briefRefs.match(
+      /^- question:\s+threadId=(\S+)\s+requestId=(\S+)\s+questionId=(\S+)/m,
+    );
+    expect(questionRefMatch).not.toBeNull();
+    const parsedThreadId = questionRefMatch?.[1] ?? "";
+    const parsedRequestId = questionRefMatch?.[2] ?? "";
+    const parsedQuestionId = questionRefMatch?.[3] ?? "";
+
+    const callsBeforeExplicit = mockT3.calls.length;
+    const explicitAnswer = await callMcpTool(
+      server.url,
+      tokens.accessToken,
+      "t3_answer_question",
+      {
+        threadId: parsedThreadId,
+        requestId: parsedRequestId,
+        answers: { [parsedQuestionId]: "No" },
+      },
+    );
+    expect(explicitAnswer.isError).toBe(false);
+    const explicitCalls = mockT3.calls.slice(callsBeforeExplicit);
+    expect(explicitCalls).toHaveLength(1);
+    expect(explicitCalls[0]).toMatchObject({
+      name: "t3_pending_request",
+      arguments: {
+        action: "respond",
+        threadId: "thread-1",
+        requestId: "req-1",
+        answers: { "q-cookie": "No" },
+      },
+    });
   });
 });

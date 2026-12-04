@@ -100,6 +100,7 @@ export interface T3ThreadSummary {
   pinned?: boolean | null;
   blockedOnThreadWait?: boolean | null;
   parentThreadId: string | null;
+  relationshipToParent?: "fork" | "subagent" | null;
   itemCount: number;
   createdAt: string;
   updatedAt: string;
@@ -155,6 +156,7 @@ export interface T3ThreadDetail {
 export interface T3PendingQuestionOption {
   label: string;
   description?: string;
+  value?: string;
 }
 
 export interface T3PendingQuestion {
@@ -163,6 +165,7 @@ export interface T3PendingQuestion {
   question: string;
   options?: T3PendingQuestionOption[];
   multiSelect?: boolean;
+  allowCustomAnswer?: boolean;
 }
 
 export interface T3PendingRequestListResult {
