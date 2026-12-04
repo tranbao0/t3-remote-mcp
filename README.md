@@ -35,7 +35,7 @@ Setup then prints your connector URL and your approval passphrase:
 https://<your-host>.<your-tailnet>.ts.net/mcp
 ```
 
-Claude custom remote MCP connectors require HTTPS port 443; non-standard ports such as 8443 fail before OAuth.
+Claude custom remote MCP connectors require HTTPS port 443; Claude cannot connect to a URL with another port such as 8443.
 Save the approval passphrase for step 3.
 
 ### 2. Start the bridge
@@ -48,11 +48,26 @@ The bridge listens on `http://127.0.0.1:4123` by default.
 
 ### 3. Add the connector in Claude
 
-1. Open Claude.
-2. Open **Settings -> Connectors -> Add custom connector**.
-3. Paste the connector URL from step 1 (`https://<your-host>.<your-tailnet>.ts.net/mcp`).
-4. Enter your approval passphrase on the approval screen.
-5. Select **Approve**.
+Use Claude on the web or Claude Desktop to add the custom connector.
+
+1. Open **Customize -> Connectors**.
+2. Select **+ Add** -> **Add custom connector** (or **Add** -> **Custom -> Web**).
+3. Enter a short connector name such as **T3 Code**.
+4. Paste the connector URL from step 1 (`https://<your-host>.<your-tailnet>.ts.net/mcp`).
+5. Select **Continue** to review the authentication settings Claude detects.
+6. Select **Continue**, then select **Add**.
+7. Enter your approval passphrase on the approval screen.
+8. Select **Approve**.
+
+After you connect, open **Customize -> Connectors** on the web or in Claude Desktop.
+Select your connector and open the **Permissions** tab to see **Tool permissions**.
+On each tool's row, set read-only tools and routine write tools you trust to **Always allow** so Claude runs them without asking.
+Set destructive tools (`t3_interrupt_thread` and `t3_merge_pull_request`) to **Always ask** so Claude asks before each use in chat and Cowork in every mode.
+**Always ask** is rolling out gradually and may not appear on your account.
+If you have only **Needs approval**, Auto mode can run those tools without asking unless an automated check flags the action as risky; use **Manual** mode to approve every **Needs approval** action yourself.
+On Apple Watch, tap **Always allow** on a permission card only for trusted tools.
+That choice applies everywhere you use Claude and overrides **Always ask**.
+For destructive tools, tap **Allow once** or **Decline**.
 
 ## CLI Commands
 
@@ -81,10 +96,13 @@ Pair the official T3 Code iPhone app (`T3 Code - Remote Claude & more`) to mirro
 ## Available Voice Tools
 
 Every tool returns short plain text for voice playback.
+Every tool that takes a project or thread accepts its spoken name directly.
+When only one open thread has a single pending question, `t3_answer_question` answers it in one call (up to 300 open threads checked).
+If more than 300 threads are open, name the thread in your request.
 
 | Tool | Access | Description |
 | --- | --- | --- |
-| `t3_brief` | Read-only | Summarize threads that need attention, active runs, recent failures, and finished work. |
+| `t3_brief` | Read-only | Summarize threads with pending questions, active runs, recent failures, and finished work. |
 | `t3_list_projects` | Read-only | List your T3 Code projects. |
 | `t3_list_threads` | Read-only | List threads across all projects or filter by project, status, or title. |
 | `t3_read_thread` | Read-only | Read recent updates and pending questions in a thread. |
@@ -95,7 +113,7 @@ Every tool returns short plain text for voice playback.
 | `t3_organize_thread` | Write | Pin, settle, snooze, archive, mark unread, or flag a thread for reply. |
 | `t3_pr_action` | Write | Rerun CI checks, watch or unwatch a pull request, or post a pull request comment. |
 | `t3_interrupt_thread` | Destructive | Stop an active run in a thread, or interrupt and restart the thread with a new message. |
-| `t3_merge_pull_request` | Destructive | Merge a pull request; Claude asks for confirmation first. |
+| `t3_merge_pull_request` | Destructive | Merge an open pull request using squash, merge, or rebase. |
 
 ## Manual Setup Reference
 

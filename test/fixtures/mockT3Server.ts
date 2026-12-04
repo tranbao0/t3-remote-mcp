@@ -15,6 +15,7 @@ import type {
   T3Project,
   T3PullRequestCommentResult,
   T3PullRequestDetail,
+  T3PullRequestEntry,
   T3PullRequestMergeResult,
   T3PullRequestWatchResult,
   T3SendMessageResult,
@@ -53,6 +54,10 @@ export interface MockT3ServerHandle {
   setAlwaysFailSession(enabled: boolean): void;
   setToolFailure(toolName: string, message: string | null): void;
   setPullRequestOverride(override: Partial<T3PullRequestDetail> | null): void;
+  addProject(project: T3Project): void;
+  addThread(thread: T3ThreadSummary): void;
+  setThreadPullRequests(threadId: string, pullRequests: T3PullRequestEntry[]): void;
+  setPendingRequests(threadId: string, requests: T3PendingRequestReadResult[]): void;
   close(): Promise<void>;
 }
 
@@ -112,7 +117,7 @@ function createSampleThreads(): T3ThreadSummary[] {
       projectId: "proj-alpha",
       title: "Fix login redirect",
       link: "t3://thread/thread-1",
-      status: "waiting",
+      status: "running",
       latestRunId: "run-101",
       model: "model-standard",
       runtimeMode: "auto",
@@ -126,6 +131,7 @@ function createSampleThreads(): T3ThreadSummary[] {
       pinned: true,
       blockedOnThreadWait: false,
       parentThreadId: null,
+      relationshipToParent: null,
       itemCount: 4,
       createdAt: "2026-01-15T09:00:00.000Z",
       updatedAt: "2026-01-15T11:30:00.000Z",
@@ -135,7 +141,7 @@ function createSampleThreads(): T3ThreadSummary[] {
       projectId: "proj-beta",
       title: "Schema migration",
       link: "t3://thread/thread-2",
-      status: "idle",
+      status: "waiting",
       latestRunId: "run-102",
       model: "model-standard",
       runtimeMode: "auto",
@@ -147,8 +153,9 @@ function createSampleThreads(): T3ThreadSummary[] {
       snoozed: false,
       snoozedUntil: null,
       pinned: false,
-      blockedOnThreadWait: true,
+      blockedOnThreadWait: false,
       parentThreadId: null,
+      relationshipToParent: null,
       itemCount: 3,
       createdAt: "2026-01-15T08:30:00.000Z",
       updatedAt: "2026-01-15T11:20:00.000Z",
@@ -301,6 +308,49 @@ export async function startMockT3Server(
 
   const projects = createSampleProjects();
   const threads = createSampleThreads();
+  const threadPullRequests = new Map<string, T3PullRequestEntry[]>([
+    [
+      "thread-1",
+      [
+        {
+          host: "github.example.test",
+          repository: "example/alpha-app",
+          number: 42,
+          url: "https://github.example.test/example/alpha-app/pull/42",
+          source: "linked",
+          watching: true,
+          state: "open",
+          title: "Fix login redirect validation",
+          headBranch: "fix/login",
+          baseBranch: "main",
+          isDraft: false,
+          stack: null,
+        },
+      ],
+    ],
+  ]);
+  const pendingRequestsByThread = new Map<string, T3PendingRequestReadResult[]>([
+    [
+      "thread-1",
+      [
+        {
+          requestId: "req-1",
+          questions: [
+            {
+              id: "q-cookie",
+              header: "Fallback",
+              question: "Keep cookie fallback?",
+              options: [
+                { label: "Yes", description: "Keep the existing cookie fallback" },
+                { label: "No", description: "Remove the cookie fallback" },
+              ],
+              multiSelect: false,
+            },
+          ],
+        },
+      ],
+    ],
+  ]);
   const calls: MockT3ToolCallRecord[] = [];
 
   const registeredClients = new Map<string, { clientName: string; redirectUris: string[] }>();
@@ -816,10 +866,25 @@ export async function startMockT3Server(
   function dispatchMockTool(name: string, args: Record<string, unknown>) {
     switch (name) {
       case "t3_project_list": {
-        const limit = typeof args.limit === "number" ? args.limit : projects.length;
+        const activeProjects = projects.filter((p) => p.deletedAt === null);
+        const cursor =
+          typeof args.cursor === "number" &&
+          Number.isInteger(args.cursor) &&
+          args.cursor >= 0
+            ? args.cursor
+            : 0;
+        let limit = 20;
+        if (typeof args.limit === "number") {
+          if (!Number.isInteger(args.limit) || args.limit < 1) {
+            return mcpToolError("invalid_params", "limit must be a positive integer.");
+          }
+          limit = Math.min(args.limit, 100);
+        }
+        const page = activeProjects.slice(cursor, cursor + limit);
         const result: T3ListProjectsResult = {
-          projects: projects.slice(0, limit),
-          nextCursor: null,
+          projects: page,
+          nextCursor:
+            cursor + limit < activeProjects.length ? cursor + limit : null,
         };
         return mcpToolSuccess(result);
       }
@@ -832,7 +897,19 @@ export async function startMockT3Server(
           );
         }
 
-        let filtered = [...threads];
+        const includeSubagents = args.includeSubagents !== false;
+        let filtered = [...threads]
+          .filter(
+            (t) =>
+              includeSubagents ||
+              (t.relationshipToParent !== "subagent" &&
+                (t.relationshipToParent === "fork" || t.parentThreadId === null)),
+          )
+          .sort(
+            (left, right) =>
+              Date.parse(right.updatedAt) - Date.parse(left.updatedAt) ||
+              right.threadId.localeCompare(left.threadId),
+          );
         if (typeof args.projectId === "string") {
           filtered = filtered.filter((t) => t.projectId === args.projectId);
         }
@@ -847,17 +924,38 @@ export async function startMockT3Server(
           filtered = filtered.filter((t) => t.snoozed === args.snoozed);
         }
         if (typeof args.titleContains === "string") {
-          const needle = args.titleContains.toLowerCase();
-          filtered = filtered.filter((t) => t.title.toLowerCase().includes(needle));
+          const trimmed = args.titleContains.trim();
+          if (trimmed.length === 0 || trimmed.length > 256) {
+            return mcpToolError(
+              "invalid_params",
+              "titleContains must be a non-empty string up to 256 characters.",
+            );
+          }
+          const needle = trimmed.toLocaleLowerCase();
+          filtered = filtered.filter((t) =>
+            t.title.toLocaleLowerCase().includes(needle),
+          );
         }
 
+        const cursor =
+          typeof args.cursor === "number" &&
+          Number.isInteger(args.cursor) &&
+          args.cursor >= 0
+            ? args.cursor
+            : 0;
+        let limit = 10;
+        if (typeof args.limit === "number") {
+          if (!Number.isInteger(args.limit) || args.limit < 1) {
+            return mcpToolError("invalid_params", "limit must be a positive integer.");
+          }
+          limit = Math.min(args.limit, 100);
+        }
         const total = filtered.length;
-        const limit = typeof args.limit === "number" ? args.limit : 20;
         const result: T3ListThreadsResult = {
           projectId: typeof args.projectId === "string" ? args.projectId : null,
           currentThreadId: null,
-          threads: filtered.slice(0, limit),
-          nextCursor: null,
+          threads: filtered.slice(cursor, cursor + limit),
+          nextCursor: cursor + limit < total ? cursor + limit : null,
           total,
         };
         return mcpToolSuccess(result);
@@ -930,7 +1028,7 @@ export async function startMockT3Server(
             branch: threadId === "thread-1" ? "fix/login" : "main",
             worktreePath: threadId === "thread-1" ? "/workspace/alpha-app-wt" : null,
             runCount: 2,
-            pendingRequestCount: threadId === "thread-1" ? 1 : 0,
+            pendingRequestCount: (pendingRequestsByThread.get(threadId) ?? []).length,
             archived: false,
           },
           recentRuns: [
@@ -957,33 +1055,21 @@ export async function startMockT3Server(
         const threadId = String(args.threadId ?? "");
 
         if (action === "list") {
+          const pending = pendingRequestsByThread.get(threadId) ?? [];
           const result: T3PendingRequestListResult = {
-            requestIds: threadId === "thread-1" ? ["req-1"] : [],
+            requestIds: pending.map((req) => req.requestId),
           };
           return mcpToolSuccess(result);
         }
 
         if (action === "read") {
           const requestId = String(args.requestId ?? "");
-          if (threadId !== "thread-1" || requestId !== "req-1") {
+          const pending = pendingRequestsByThread.get(threadId) ?? [];
+          const found = pending.find((req) => req.requestId === requestId);
+          if (!found) {
             return mcpToolError("not_found", `Pending request ${requestId} not found.`);
           }
-          const result: T3PendingRequestReadResult = {
-            requestId: "req-1",
-            questions: [
-              {
-                id: "q-cookie",
-                header: "Fallback",
-                question: "Keep cookie fallback?",
-                options: [
-                  { label: "Yes", description: "Keep the existing cookie fallback" },
-                  { label: "No", description: "Remove the cookie fallback" },
-                ],
-                multiSelect: false,
-              },
-            ],
-          };
-          return mcpToolSuccess(result);
+          return mcpToolSuccess(found);
         }
 
         if (action === "respond") {
@@ -1056,26 +1142,15 @@ export async function startMockT3Server(
 
       case "list_thread_pull_requests": {
         const threadId = String(args.threadId ?? "");
+        let linked = [...(threadPullRequests.get(threadId) ?? [])];
+        if (Array.isArray(args.states) && args.states.length > 0) {
+          const allowed = new Set(args.states as string[]);
+          linked = linked.filter(
+            (pr) => pr.state !== null && allowed.has(pr.state),
+          );
+        }
         const result: T3ListPullRequestsResult = {
-          pullRequests:
-            threadId === "thread-1"
-              ? [
-                  {
-                    host: "github.example.test",
-                    repository: "example/alpha-app",
-                    number: 42,
-                    url: "https://github.example.test/example/alpha-app/pull/42",
-                    source: "linked",
-                    watching: true,
-                    state: "open",
-                    title: "Fix login redirect validation",
-                    headBranch: "fix/login",
-                    baseBranch: "main",
-                    isDraft: false,
-                    stack: null,
-                  },
-                ]
-              : [],
+          pullRequests: linked,
           chains: [],
           nextCursor: null,
         };
@@ -1299,6 +1374,18 @@ export async function startMockT3Server(
     },
     setPullRequestOverride(override: Partial<T3PullRequestDetail> | null) {
       pullRequestOverride = override;
+    },
+    addProject(project: T3Project) {
+      projects.push(project);
+    },
+    addThread(thread: T3ThreadSummary) {
+      threads.push(thread);
+    },
+    setThreadPullRequests(threadId: string, pullRequests: T3PullRequestEntry[]) {
+      threadPullRequests.set(threadId, [...pullRequests]);
+    },
+    setPendingRequests(threadId: string, requests: T3PendingRequestReadResult[]) {
+      pendingRequestsByThread.set(threadId, [...requests]);
     },
     async close() {
       await new Promise<void>((resolve, reject) => {

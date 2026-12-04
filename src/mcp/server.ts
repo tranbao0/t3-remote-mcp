@@ -17,14 +17,27 @@ interface ActiveExchange {
   cleaned: boolean;
 }
 
+export const VOICE_SERVER_INSTRUCTIONS = [
+  "Keep spoken replies short and natural in plain English.",
+  "Never read aloud [Refs - do not read aloud] lines, internal IDs, UUIDs, request IDs, commit hashes, or raw URLs.",
+  "Act directly on the user's request in as few tool calls as possible without redundant lookups.",
+  "Reuse exact IDs from [Refs - do not read aloud] lines or pass project and thread names directly when supported.",
+  "Summarize code, logs, and errors in plain English.",
+].join(" ");
+
 function createMcpServer(
   backend: T3BackendClient,
   info: { name?: string; version?: string } = {},
 ): McpServer {
-  const server = new McpServer({
-    name: info.name ?? SERVICE_NAME,
-    version: info.version ?? SERVICE_VERSION,
-  });
+  const server = new McpServer(
+    {
+      name: info.name ?? SERVICE_NAME,
+      version: info.version ?? SERVICE_VERSION,
+    },
+    {
+      instructions: VOICE_SERVER_INSTRUCTIONS,
+    },
+  );
   registerT3Tools(server, backend);
   return server;
 }

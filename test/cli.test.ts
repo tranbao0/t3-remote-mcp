@@ -532,6 +532,9 @@ describe("setup command", () => {
     expect(output).toContain("generated-passphrase-123456");
     expect(output).toContain("https://demo-box.tail-example.ts.net/mcp");
     expect(output).toContain("node dist/bin.js start");
+    expect(output).toContain(
+      "2. In Claude, open Customize -> Connectors, select + Add -> Add custom connector, and enter https://demo-box.tail-example.ts.net/mcp.",
+    );
   });
 
   it("does not treat non-JSON warning text from t3 auth session issue as a token", async () => {
@@ -832,7 +835,12 @@ describe("setup command", () => {
     expect(output).toContain("https://demo-box.tail-example.ts.net:8443/mcp");
     expect(output).toMatch(/443/);
     expect(output).toMatch(/recommended for Claude/i);
-    expect(output).toMatch(/Warning:.*8443.*443/i);
+    expect(output).toContain(
+      "2. Use port 8443 (Claude cannot connect to a URL with another port)",
+    );
+    expect(output).toContain(
+      "Warning: Claude cannot connect to a URL with port 8443. Use port 443 for Claude.",
+    );
     expect(output).not.toContain("mock-admin-token-443");
   });
 
